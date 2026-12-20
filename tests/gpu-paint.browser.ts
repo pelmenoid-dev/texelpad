@@ -1,3 +1,4 @@
+import { setTestModel } from './fixtures/demo';
 import * as THREE from 'three';
 import { Studio } from '../src/studio';
 import { GpuPainter, GpuStroke } from '../src/gpu-paint';
@@ -10,6 +11,7 @@ import { reportResults } from './browser-report';
 import type { BrowserResult } from './browser-report';
 const tests: BrowserResult[] = [];
 const studio = new Studio(document.querySelector<HTMLDivElement>('#studio')!, () => { }, () => { }, () => { });
+studio.setMaterialMode('material');
 const painter = new GpuPainter(studio.renderer);
 const brush: Brush = { tool: 'brush', size: 128, opacity: .4, hardness: .35, color: '#b23d78', value: .63 };
 function expect(value: unknown, message: string): asserts value { if (!value)
@@ -60,7 +62,7 @@ function plane() {
     const u = uv.getX(i), v = uv.getY(i);
     uv.setXY(i, .12 + .35 * u + .09 * v, .14 + .06 * u + .29 * v);
   }
-  studio.setModel(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial()));
+  setTestModel(studio, new THREE.Mesh(geometry, new THREE.MeshBasicMaterial()));
   studio.camera.position.set(0, 1.5, 5);
   studio.controls.target.set(0, 1.5, 0);
   studio.controls.update();
@@ -79,15 +81,15 @@ async function run() {
     expect(studio.renderer.getContext().getError() === 0, 'Initial GL error');
   });
   plane();
-  for (const tool of ['pencil', 'brush', 'eraser'] as const)
+  for (const [tool, hardness] of [['brush', 1], ['brush', brush.hardness], ['eraser', 1]] as const)
     for (const grayscale of [false, true])
-      await check(`${tool}, ${grayscale ? 'mask' : 'diffuse'}: alpha, UV edges and batched samples match CPU`, () => {
+      await check(`${tool} (hardness ${hardness}), ${grayscale ? 'mask' : 'diffuse'}: alpha, UV edges and batched samples match CPU`, () => {
         const actual = blankMap('diffuse', 127, 63);
         for (let i = 0; i < actual.data.length; i++)
           actual.data[i] = (i * 13 + 137) % 256;
         const expected = copyPixels(actual), cpu = new ProjectedStroke(expected, studio.meshes, studio.camera, 800, 600), gpu = begin(actual, grayscale);
         try {
-          const settings = { ...brush, tool };
+          const settings = { ...brush, tool, hardness };
           for (let i = 0; i < 40; i++) {
             const x = 330 + Math.sin(i * .25) * 100, y = 280 + Math.cos(i * .2) * 65;
             cpu.dab(x, y, settings, grayscale);
@@ -118,12 +120,13 @@ async function run() {
       gpu.dispose();
     }
   });
-  for (const grayscale of [false, true]) for (const levels of [4, 11, 256])
+  for (const grayscale of [false, true]) for (const levels of [4, 11, 17, 256])
     await check(`GPU display and asynchronous preview preserve ${levels}-level Bayer, orientation, alpha and ${grayscale ? 'mask values' : 'sRGB colors'}`, async () => {
       const actual = blankMap('diffuse', 127, 63);
       for (let i = 0; i < actual.data.length; i++)
         actual.data[i] = (i * 13 + 137) % 256;
-      const padding = buildUvPadding(studio.meshes, 127, 63), settings = { enabled: true, texels: 4.3, dither: .73, levels };
+      const padding = buildUvPadding(studio.meshes, 127, 63), settings: Processing = { enabled: true, texels: 4.3, dither: .73, levels };
+      if (levels === 17) settings.colors = { brightness: -18, contrast: 35, saturation: -64 };
       const processed = processMap(actual, 256, 128, settings, padding), { width, height } = processed, sampling = new Uint32Array(width * height);
       for (let y = 0; y < height; y++)
         for (let x = 0; x < width; x++) {
@@ -144,7 +147,7 @@ async function run() {
       await pending;
         gpu.commit();
         expect(preview, 'Preview was not delivered');
-        comparison(preview, processMap(actual, 256, 128, settings, padding));
+        comparison(preview, processMap(actual, 256, 128, settings, padding, grayscale ? 'spec' : 'diffuse'));
         expect(studio.renderer.getContext().getError() === 0, 'GPU display error');
       }
       finally {
@@ -162,10 +165,10 @@ async function run() {
     const a = new THREE.Mesh(front, material), b = new THREE.Mesh(back, material);
     a.position.z = .02;
     group.add(a, b);
-    studio.setModel(group);
+    setTestModel(studio, group);
     const actual = blankMap('diffuse', 128, 128), expected = copyPixels(actual), cpu = new ProjectedStroke(expected, studio.meshes, studio.camera, 800, 600), gpu = begin(actual);
     try {
-      const settings = { ...brush, tool: 'pencil' as const, size: 2000, opacity: 1 };
+      const settings = { ...brush, hardness: 1, size: 2000, opacity: 1 };
       cpu.dab(400, 300, settings, false);
       dab(gpu, 400, 300, settings);
       gpu.commit();
@@ -176,7 +179,7 @@ async function run() {
     }
   });
   plane();
-  studio.maps = { diffuse: blankMap('diffuse',128,64), spec: blankMap('spec',64,96), glow: blankMap('glow',96,64) };
+  studio.current.maps = { diffuse: blankMap('diffuse',128,64), spec: blankMap('spec',64,96), glow: blankMap('glow',96,64) };
   studio.setProcessing({enabled:true,texels:2.5,levels:4,dither:.8});
   for (const kind of ['diffuse','spec','glow'] as const) await check(`${kind}: live binding, commit and undo/redo keep independent map sizes`,async()=>{
     studio.selectMap(kind);
@@ -186,7 +189,7 @@ async function run() {
     await new Promise(requestAnimationFrame);
     expect(Reflect.get(studio,'stroke') instanceof GpuStroke,'Map did not use GPU painting');
     const texture=kind==='diffuse'?studio.material.map:kind==='spec'?studio.material.specularMap:studio.material.emissiveMap;
-    expect(texture!==studio.textures[kind],'Model did not bind the live GPU map');
+    expect(texture!==studio.current.textures[kind],'Model did not bind the live GPU map');
     pointer('pointermove',420,300);pointer('pointerup');
     const after=copyPixels(studio.maps[kind]);
     expect(after.data.some((value,i)=>value!==before.data[i]),'Map did not commit paint');
@@ -195,7 +198,8 @@ async function run() {
     studio.redo();comparison(studio.maps[kind],after,0);
     expect(studio.renderer.getContext().getError()===0,'Live map left a WebGL error');
   });
-  await studio.loadModel(new File([await (await fetch('./fixtures/cube.fbx')).arrayBuffer()], 'cube.fbx'));
+  studio.newProject();
+  await studio.importModels([new File([await (await fetch('./fixtures/cube.fbx')).arrayBuffer()], 'cube.fbx')]);
   for (const [resolution, size] of [[512, 40], [512, 128], [1024, 128]])
     await check(`FBX cube with overlapping UVs: ${resolution}px map, ${size}px brush preserves interior pixels and UV boundaries`, () => {
       const actual = blankMap('diffuse', resolution, resolution), expected = copyPixels(actual);
@@ -323,7 +327,7 @@ async function run() {
     studio.brush.color = '#32ba79';
     pointer('pointerdown');
     pointer('pointerup');
-    expect(studio.history.past.length === 2, 'Painting did not resume after restoration');
+    expect(Number(studio.history.past.length) === 2, 'Painting did not resume after restoration');
   });
   await check('GPU resources are released after completed strokes and painter disposal', () => {
     const before = studio.renderer.info.memory.textures;

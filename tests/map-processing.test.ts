@@ -3,6 +3,23 @@ import assert from 'node:assert/strict';
 import { blankMap, processMap } from '../src/maps.ts';
 
 const settings = { enabled: true, texels: 1, levels: 4, dither: 1 };
+test('diffuse color adjustments are reversible, precede quantization and preserve alpha and masks', () => {
+  const source = blankMap('diffuse', 1, 1);
+  source.data.set([255, 0, 0, 63]);
+  const neutral = { brightness: 0, contrast: 0, saturation: 0 };
+  const adjust = (values: Partial<typeof neutral>, enabled = false, kind: 'diffuse' | 'spec' | 'glow' = 'diffuse') =>
+    [...processMap(source, 1, 1, { ...settings, enabled, dither: 0, colors: { ...neutral, ...values } }, undefined, kind).data];
+  assert.deepEqual(adjust({ saturation: -100 }), [54, 54, 54, 63]);
+  assert.deepEqual(adjust({ saturation: -100 }, true), [85, 85, 85, 63]);
+  assert.deepEqual(adjust({ contrast: -100 }), [128, 128, 128, 63]);
+  assert.deepEqual(adjust({ brightness: 100 }), [255, 255, 255, 63]);
+  assert.deepEqual(adjust({ brightness: -100 }), [0, 0, 0, 63]);
+  for (const kind of ['spec', 'glow'] as const)
+    assert.deepEqual(adjust({ brightness: -100 }, true, kind), [255, 0, 0, 63]);
+  assert.deepEqual(adjust(neutral), [255, 0, 0, 63]);
+  assert.deepEqual([...source.data], [255, 0, 0, 63]);
+});
+
 test('four-level Bayer spreads midgray between adjacent levels with a balanced average', () => {
   const source = blankMap('spec', 8, 8);
   for (let i = 0; i < source.data.length; i += 4) source.data.set([128, 128, 128, i % 256], i);
@@ -45,4 +62,14 @@ test('Bayer uses output grid coordinates for differently sized maps; disabling i
   const disabled = processMap(large, 16, 16, { ...settings, enabled: false, texels: 8 });
   assert.deepEqual(disabled, large);
   assert.notEqual(disabled.data, large.data);
+});
+
+test('one texel per pixel preserves native mask sizes independently of color levels', () => {
+  const mask = blankMap('spec', 8, 12);
+  mask.data[0] = 128;
+  const full = processMap(mask, 32, 16, { ...settings, levels: 256 });
+  assert.deepEqual(full, mask);
+  const limited = processMap(mask, 32, 16, { ...settings, levels: 2, dither: 0 });
+  assert.deepEqual([limited.width, limited.height], [8, 12]);
+  assert.equal(limited.data[0], 255);
 });

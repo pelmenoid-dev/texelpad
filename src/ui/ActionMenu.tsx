@@ -7,6 +7,7 @@ type Action = {
   onSelect: () => void;
   disabled?: boolean;
   shortcut?: string;
+  checked?: boolean;
 };
 type Props = {
   label: string;
@@ -16,9 +17,7 @@ type Props = {
   disabled?: boolean;
   className?: string;
   triggerClass?: string;
-  title?: string;
   onOpen?: () => void;
-  closeKey?: unknown;
 };
 export function ActionMenu({
   label,
@@ -28,9 +27,7 @@ export function ActionMenu({
   disabled,
   className = '',
   triggerClass = 'project-menu-trigger',
-  title,
-  onOpen,
-  closeKey
+  onOpen
 }: Props) {
   const [open, setOpen] = useState(false),
     [position, setPosition] = useState({
@@ -41,7 +38,7 @@ export function ActionMenu({
     menu = useRef<HTMLDivElement>(null),
     last = useRef(false),
     id = useId();
-  const items = () => Array.from(menu.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
+  const items = () => Array.from(menu.current?.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]:not(:disabled)') ?? []);
   const close = (focus = false) => {
     setOpen(false);
     if (focus) trigger.current?.focus({
@@ -55,7 +52,7 @@ export function ActionMenu({
   };
   useEffect(() => {
     setOpen(false);
-  }, [disabled, closeKey]);
+  }, [disabled]);
   useLayoutEffect(() => {
     if (!open || !trigger.current || !menu.current) return;
     const place = () => {
@@ -87,7 +84,7 @@ export function ActionMenu({
     const outside = (e: PointerEvent) => {
       const target = e.target as HTMLElement;
       if (inside(target)) return;
-      if (target.closest('.viewport')) {
+      if (target.closest('.viewport, .texture-paint-canvas')) {
         e.preventDefault();
         e.stopPropagation();
         trigger.current?.focus({
@@ -112,7 +109,6 @@ export function ActionMenu({
       type="button"
       className={triggerClass}
       aria-label={label}
-      title={title}
       aria-haspopup="menu"
       aria-expanded={open}
       aria-controls={open ? id : undefined}
@@ -165,7 +161,8 @@ export function ActionMenu({
       {actions.map(action => <button
         type="button"
         key={action.label}
-        role="menuitem"
+        role={action.checked === undefined ? 'menuitem' : 'menuitemradio'}
+        aria-checked={action.checked}
         tabIndex={-1}
         disabled={action.disabled}
         onClick={() => {

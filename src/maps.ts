@@ -1,17 +1,27 @@
+import { recordEdit } from './edit-order.ts';
 import { paddedIndex } from './uv-padding.ts';
 import type { UvPadding } from './uv-padding.ts';
+export type MaterialMode = 'color' | 'material';
 export type MapKind = 'diffuse' | 'spec' | 'glow';
 export const MAPS: MapKind[] = ['diffuse', 'spec', 'glow'];
 export type Pixels = {
+  placeholder?: boolean;
   width: number;
   height: number;
   data: Uint8ClampedArray;
 };
+export type ColorAdjustments = Readonly<{
+  brightness: number;
+  contrast: number;
+  saturation: number;
+}>;
+export const neutralColors: ColorAdjustments = { brightness: 0, contrast: 0, saturation: 0 };
 export type Processing = {
   enabled: boolean;
   texels: number;
   dither: number;
   levels: number;
+  colors?: ColorAdjustments;
 };
 export const defaults: Processing = {
   enabled: true,
@@ -26,27 +36,40 @@ export function gridSize(width: number, height: number, texels: number) {
 // Rows are Bayer cells, columns are source bytes. Both CPU processing and the
 // live GPU display use these exact bytes, avoiding quantization-boundary drift.
 // Diffuse is quantized in its encoded sRGB values; masks in linear intensity.
-export function quantizationTable(settings?: Pick<Processing, 'enabled' | 'levels' | 'dither'>) {
+export function quantizationTable(settings?: Pick<Processing, 'enabled' | 'levels' | 'dither'>, colors?: ColorAdjustments) {
   const steps = settings?.enabled ? Math.max(1, Math.min(255, Math.round(settings.levels) - 1)) : 255;
   const strength = settings?.enabled ? Math.max(0, Math.min(1, settings.dither)) : 0;
+  // Contrast pivots around middle gray. Brightness blends toward white or black.
+  const brightness = (colors?.brightness ?? 0) / 100;
+  const contrast = 1 + (colors?.contrast ?? 0) / 100;
+  const curve = new Uint8Array(256);
+  for (let value = 0; value < 256; value++) {
+    const contrasted = Math.min(255, Math.max(0, (value - 127.5) * contrast + 127.5));
+    curve[value] = Math.round(contrasted * (1 - Math.abs(brightness)) + Math.max(0, brightness) * 255);
+  }
   const table = new Uint8Array(256 * 64);
   for (let cell = 0; cell < 64; cell++) {
     const offset = ((bayer[cell] + .5) / 64 - .5) * strength;
     for (let value = 0; value < 256; value++) {
-      const level = Math.max(0, Math.min(steps, Math.floor(value * steps / 255 + offset + .5)));
+      const level = Math.max(0, Math.min(steps, Math.floor(curve[value] * steps / 255 + offset + .5)));
       table[cell * 256 + value] = Math.round(level * 255 / steps);
     }
   }
   return table;
 }
-export function processMap(source: Pixels, width: number, height: number, settings: Processing, padding?: UvPadding): Pixels {
-  if (!settings.enabled) return {
+export function processMap(source: Pixels, width: number, height: number, settings: Processing, padding?: UvPadding, kind: MapKind = 'diffuse'): Pixels {
+  const adjustments = kind === 'diffuse' ? settings.colors : undefined;
+  if (!settings.enabled && !adjustments) return {
     ...source,
     data: source.data.slice()
   };
-  const [w, h] = gridSize(width, height, settings.texels);
+  // At 1:1, each map keeps its own resolution, even when masks differ from Diffuse.
+  const [w, h] = !settings.enabled || settings.texels === 1
+    ? [source.width, source.height]
+    : gridSize(width, height, settings.texels);
   const data = new Uint8ClampedArray(w * h * 4);
-  const colors = quantizationTable(settings);
+  const colors = quantizationTable(settings, adjustments);
+  const saturation = adjustments?.saturation ?? 0;
   const rx = Math.ceil(source.width / w),
     ry = Math.ceil(source.height / h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
@@ -56,7 +79,15 @@ export function processMap(source: Pixels, width: number, height: number, settin
     const src = (padding ? paddedIndex(padding, pixel, rx, ry) : pixel) * 4,
       dst = (y * w + x) * 4;
     const cell = ((y & 7) * 8 + (x & 7)) * 256;
-    for (let c = 0; c < 3; c++) data[dst + c] = colors[cell + source.data[src + c]];
+    // Match the integer sRGB luma and rounding in the live paint shader.
+    const gray = saturation
+      ? Math.round((source.data[src] * 2126 + source.data[src + 1] * 7152 + source.data[src + 2] * 722) / 10000)
+      : 0;
+    for (let c = 0; c < 3; c++) {
+      const value = source.data[src + c];
+      const channel = saturation ? Math.max(0, Math.min(255, Math.round(value + (value - gray) * saturation / 100))) : value;
+      data[dst + c] = colors[cell + channel];
+    }
     data[dst + 3] = source.data[src + 3];
   }
   return {
@@ -80,9 +111,24 @@ export function pixelsOf(c: HTMLCanvasElement): Pixels {
     })!.getImageData(0, 0, c.width, c.height).data
   };
 }
-export function blankMap(kind: MapKind, w = 512, h = 512): Pixels {
+const defaultMapSize = 512;
+const defaultMapValue = (kind: MapKind) => kind === 'diffuse' ? 212 : 0;
+
+// Old files stored the initial fill as pixels without recording whether a
+// texture was supplied. Only consider an exact match to the original canvas.
+export function isDefaultFill(map: Pixels, kind: MapKind) {
+  if (map.width !== defaultMapSize || map.height !== defaultMapSize) return false;
+  const value = defaultMapValue(kind);
+  const { data } = map;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] !== value || data[i + 1] !== value || data[i + 2] !== value || data[i + 3] !== 255) return false;
+  }
+  return true;
+}
+
+export function blankMap(kind: MapKind, w = defaultMapSize, h = defaultMapSize): Pixels {
   const data = new Uint8ClampedArray(w * h * 4),
-    value = kind === 'diffuse' ? 212 : 0;
+    value = defaultMapValue(kind);
   for (let i = 0; i < data.length; i += 4) {
     data[i] = data[i + 1] = data[i + 2] = value;
     data[i + 3] = 255;
@@ -123,22 +169,27 @@ export class History {
   past: Change[] = [];
   future: Change[] = [];
   push(change: Change) {
-    this.past.push(change);
+    this.past.push(recordEdit(change));
     this.future = [];
     while (this.past.length > 30 || this.past.length > 1 && this.bytes() > 128 * 1024 * 1024) this.past.shift();
   }
   bytes() {
     return this.past.reduce((n, x) => n + x.before.data.byteLength + x.after.data.byteLength, 0);
   }
-  undo() {
-    const c = this.past.pop();
-    if (c) this.future.push(c);
-    return c;
+  // In Color only, leave edits on the hidden maps in their original stack.
+  private move(from: Change[], to: Change[], kind?: MapKind) {
+    let i = from.length - 1;
+    while (i >= 0 && kind && from[i].kind !== kind) i--;
+    if (i < 0) return;
+    const [change] = from.splice(i, 1);
+    to.push(recordEdit(change));
+    return change;
   }
-  redo() {
-    const c = this.future.pop();
-    if (c) this.past.push(c);
-    return c;
+  undo(kind?: MapKind) {
+    return this.move(this.past, this.future, kind);
+  }
+  redo(kind?: MapKind) {
+    return this.move(this.future, this.past, kind);
   }
   clear() {
     this.past = [];

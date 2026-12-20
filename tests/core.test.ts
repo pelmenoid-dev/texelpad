@@ -92,7 +92,7 @@ const camera = () => {
   return c;
 };
 const brush = {
-  tool: 'pencil' as const,
+  tool: 'brush' as const,
   size: 80,
   opacity: 1,
   color: '#ff0000',

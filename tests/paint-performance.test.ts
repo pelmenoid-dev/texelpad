@@ -85,13 +85,13 @@ test('row scanning preserves thin diagonal UVs and fractional texel edges', () =
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute([0.05, 0.05, 0.96, 0.94, 0.97, 0.93], 2));
   const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
   mesh.updateMatrixWorld();
-  for (const tool of ['brush', 'pencil'] as const) {
+  for (const hardness of [brush.hardness, 1]) {
     const expected = blankMap('diffuse', 127, 63), actual = copyPixels(expected), view = camera();
     const fast = new ProjectedStroke(actual, [mesh], view, 320, 240);
     const reference = new ReferenceStroke(expected, [mesh], view, 320, 240);
     for (let i = 0; i < 30; i++) {
       const x = 105 + i * 4.2, y = 120 + Math.sin(i * 0.6) * 45;
-      const settings = { ...brush, tool, size: 40 };
+      const settings = { ...brush, hardness, size: 40 };
       fast.dab(x, y, settings, false);
       reference.dab(x, y, settings, false);
     }
@@ -100,9 +100,9 @@ test('row scanning preserves thin diagonal UVs and fractional texel edges', () =
   }
 });
 
-for (const tool of ['pencil', 'brush', 'eraser'] as const) {
+for (const [tool, hardness] of [['brush', 1], ['brush', brush.hardness], ['eraser', 1]] as const) {
   for (const grayscale of [false, true]) {
-    test(`${tool} ${grayscale ? 'mask' : 'diffuse'} keeps exact pixels across overlapping UVs and repeated fast dabs`, () => {
+    test(`${tool} (hardness ${hardness}) ${grayscale ? 'mask' : 'diffuse'} keeps exact pixels across overlapping UVs and repeated fast dabs`, () => {
       const front = new THREE.Mesh(new THREE.BoxGeometry(1.8, 1.8, 0.4), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
       front.rotation.y = 0.35;
       const back = new THREE.Mesh(new THREE.PlaneGeometry(2.5, 2.5), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
@@ -115,8 +115,8 @@ for (const tool of ['pencil', 'brush', 'eraser'] as const) {
       const reference = new ReferenceStroke(expected, [front, back], view, 320, 240);
       for (let i = 0; i < 20; i++) {
         const x = 160 + Math.sin(i * 0.4) * 65, y = 120 + Math.cos(i * 0.6) * 50;
-        fast.dab(x, y, { ...brush, tool }, grayscale);
-        reference.dab(x, y, { ...brush, tool }, grayscale);
+        fast.dab(x, y, { ...brush, tool, hardness }, grayscale);
+        reference.dab(x, y, { ...brush, tool, hardness }, grayscale);
         assert.deepEqual(actual.data, expected.data, `Dab ${i} differs`);
       }
     });
@@ -130,7 +130,7 @@ test('dense-mesh painting reduces exact triangle tests without changing the stro
   const accelerated = Reflect.get(StrokeVisibility.prototype, 'intersectTriangle');
   let calls = 0;
   THREE.Ray.prototype.intersectTriangle = function (...args) { calls++; return original.apply(this, args); };
-  Reflect.set(StrokeVisibility.prototype, 'intersectTriangle', function (...args: unknown[]) { calls++; return accelerated.apply(this, args); });
+  Reflect.set(StrokeVisibility.prototype, 'intersectTriangle', function (this: StrokeVisibility, ...args: unknown[]) { calls++; return accelerated.apply(this, args); });
   try {
     const expected = blankMap('diffuse', 64, 64), actual = copyPixels(expected), view = camera();
     const reference = new ReferenceStroke(expected, [mesh], view, 320, 240);

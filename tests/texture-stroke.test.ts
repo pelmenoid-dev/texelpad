@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { blankMap } from '../src/maps.ts';
 import { TextureStroke, textureRect } from '../src/texture-stroke.ts';
 import type { Brush } from '../src/projection.ts';
-const brush: Brush = { tool: 'pencil', size: 20, opacity: .5, hardness: .65, color: '#ff0000', value: .8 };
+const brush: Brush = { tool: 'brush', size: 20, opacity: .5, hardness: .65, color: '#ff0000', value: .8 };
 function dab(s: TextureStroke, x: number, y: number, b = brush, mask = false) {
   for (const _ of s.dabSteps(x, y, b, mask)) { /* Complete a dab. */ }
 }

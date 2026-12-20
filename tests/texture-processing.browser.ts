@@ -1,3 +1,4 @@
+import { setTestModel } from './fixtures/demo';
 import * as THREE from 'three';
 import { unzipSync, strFromU8 } from 'three/addons/libs/fflate.module.js';
 import { Studio } from '../src/studio';
@@ -10,6 +11,7 @@ import type { BrowserResult } from './browser-report';
 
 const tests: BrowserResult[] = [];
 const s = new Studio(document.querySelector<HTMLDivElement>('#studio')!, () => {}, () => {}, () => {});
+s.setMaterialMode('material');
 function expect(ok: unknown, message: string): asserts ok { if (!ok) throw Error(message); }
 async function check(name: string, run: () => void | Promise<void>) {
   try { await run(); tests.push({ name, pass: true }); }
@@ -31,9 +33,9 @@ async function png(bytes: Uint8Array) {
   } finally { bitmap.close(); }
 }
 async function run() {
-  s.setModel(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial()));
+  setTestModel(s, new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial()));
   s.frameModel();
-  s.maps = { diffuse: blankMap('diffuse', 64, 48), spec: blankMap('spec', 32, 96), glow: blankMap('glow', 96, 32) };
+  s.current.maps = { diffuse: blankMap('diffuse', 64, 48), spec: blankMap('spec', 32, 96), glow: blankMap('glow', 96, 32) };
   for (const kind of MAPS) {
     const map = s.maps[kind];
     for (let y = 0; y < map.height; y++) for (let x = 0; x < map.width; x++) {
@@ -56,7 +58,7 @@ async function run() {
     }
   });
   await check('Changing Dithering updates every texture and preview without reallocating GPU storage', () => {
-    const textures = MAPS.map(kind => s.textures[kind]), versions = textures.map(t => t.version);
+    const textures = MAPS.map(kind => s.current.textures[kind]), versions = textures.map(t => t.version);
     const delivered = new Map<string, Pixels>();
     const off = MAPS.map(kind => s.subscribeTexture(kind, pixels => delivered.set(kind, pixels)));
     try {
@@ -64,7 +66,7 @@ async function run() {
       MAPS.forEach((kind, i) => {
         expect(!same(coarse[i].data, s.processed[kind].data), `${kind}: dither control had no effect`);
         expect(delivered.get(kind) === s.processed[kind], `${kind}: preview did not update`);
-        expect(s.textures[kind] === textures[i] && s.textures[kind].version > versions[i], 'Texture storage was replaced or upload was missed');
+        expect(s.current.textures[kind] === textures[i] && s.current.textures[kind].version > versions[i], 'Texture storage was replaced or upload was missed');
       });
     } finally { off.forEach(stop => stop()); }
   });
@@ -121,7 +123,7 @@ async function run() {
   });
   await check('Unlit shows the processed diffuse without lights, emission or tone roll-off', () => {
     s.setRenderMode('unlit');
-    const reference = new THREE.MeshBasicMaterial({ map: s.textures.diffuse, transparent: true });
+    const reference = new THREE.MeshBasicMaterial({ map: s.current.textures.diffuse, transparent: true });
     try {
       const actual = read();
       mesh.material = reference; const expected = read();
@@ -130,9 +132,9 @@ async function run() {
     } finally { mesh.material = s.material; reference.dispose(); s.setRenderMode('lit'); }
   });
   await check('Light and camera changes never rebake the maps', () => {
-    const before = snapshots(), versions = MAPS.map(kind => s.textures[kind].version);
+    const before = snapshots(), versions = MAPS.map(kind => s.current.textures[kind].version);
     s.lightAngle = 170; s.camera.position.x += 2; s.updateMaterial(); s.composer.render();
-    MAPS.forEach((kind, i) => expect(same(before[i].data, s.processed[kind].data) && s.textures[kind].version === versions[i], 'Lighting changed a map'));
+    MAPS.forEach((kind, i) => expect(same(before[i].data, s.processed[kind].data) && s.current.textures[kind].version === versions[i], 'Lighting changed a map'));
   });
   await check('Pixel grid PNGs match all previews; Original retains source colors and dimensions', async () => {
     for (const processed of [false, true]) {

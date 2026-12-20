@@ -10,7 +10,7 @@ const studio = new Studio(document.querySelector<HTMLDivElement>('#studio')!, ()
 
 async function run() {
   const bytes = await (await fetch('./fixtures/cube.fbx')).arrayBuffer();
-  await studio.loadModel(new File([bytes], 'cube.fbx'));
+  await studio.importModels([new File([bytes], 'cube.fbx')]);
   const width = studio.host.clientWidth, height = studio.host.clientHeight;
   const view = studio.camera.clone();
   view.updateMatrixWorld();
@@ -47,7 +47,7 @@ async function run() {
       setupMs: +setup.toFixed(2), meanDabMs: +mean.toFixed(2), p95DabMs: +p95.toFixed(2),
     });
     tests.push({
-      name: `FBX ${studio.triangles} triangles, ${resolution}px map, ${size}px brush: exact original pixels`,
+      name: `FBX ${studio.current.triangles} triangles, ${resolution}px map, ${size}px brush: exact original pixels`,
       pass: firstDifference === -1,
       detail: JSON.stringify({ before: stats(before), after: stats(after), speedup: +(before.mean / after.mean).toFixed(1), firstDifference }),
     });

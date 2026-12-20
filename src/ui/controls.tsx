@@ -74,16 +74,19 @@ export function Slider({
 export function Tool({
   label,
   pressed,
+  disabled = false,
   onClick,
   children
 }: {
   label: string;
   pressed: boolean;
+  disabled?: boolean;
   onClick: () => void;
   children: ReactNode;
 }) {
   return <TogglePrimitive.Root
     className="tool"
+    disabled={disabled}
     pressed={pressed}
     onPressedChange={onClick}
     title={label}

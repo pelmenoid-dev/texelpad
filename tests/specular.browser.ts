@@ -1,3 +1,4 @@
+import { setTestModel } from './fixtures/demo';
 import * as THREE from 'three';
 import { Studio } from '../src/studio';
 import { blankMap, copyPixels } from '../src/maps';
@@ -6,6 +7,7 @@ import type { BrowserResult } from './browser-report';
 
 const tests: BrowserResult[] = [];
 const studio = new Studio(document.querySelector<HTMLDivElement>('#studio')!, () => {}, () => {}, () => {});
+studio.setMaterialMode('material');
 const renderer = studio.renderer;
 const geometry = new THREE.PlaneGeometry(2, 2);
 const scene = new THREE.Scene();
@@ -50,7 +52,7 @@ function same(a: Float32Array, b: Float32Array, tolerance = 1e-6) {
   return a.every((value, i) => Math.abs(value - b[i]) <= tolerance);
 }
 async function run() {
-  studio.maps = { diffuse: blankMap('diffuse', 32, 32), spec: blankMap('spec', 32, 32), glow: blankMap('glow', 32, 32) };
+  studio.current.maps = { diffuse: blankMap('diffuse', 32, 32), spec: blankMap('spec', 32, 32), glow: blankMap('glow', 32, 32) };
   fill('diffuse', [0, 0, 0]); fill('glow', [0, 0, 0]);
   studio.setProcessing({ enabled: false });
   studio.material.envMap = null;
@@ -107,7 +109,7 @@ async function run() {
     } finally { renderer.setRenderTarget(null); image.dispose(); cylinder.dispose(); }
   });
   await check('Studio reflections create visible highlights on a flat model and follow light rotation', () => {
-    studio.setModel(new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), new THREE.MeshBasicMaterial()));
+    setTestModel(studio, new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), new THREE.MeshBasicMaterial()));
     studio.frameModel();
     studio.lightAngle = 35;
     fill('diffuse', [90, 90, 90]);
@@ -128,7 +130,7 @@ async function run() {
   await check('Painting white on Specular changes the rendered model before pointerup and survives undo/redo', async () => {
     studio.selectMap('spec'); studio.lightAngle = 35;
     fill('spec', [0, 0, 0]); studio.refresh(); studio.history.clear();
-    Object.assign(studio.brush, { tool: 'pencil', size: 128, opacity: 1, value: 1 });
+    Object.assign(studio.brush, { tool: 'brush', hardness: 1, size: 128, opacity: 1, value: 1 });
     const canvas = renderer.domElement;
     const capture = new Set<number>();
     canvas.setPointerCapture = id => { capture.add(id); };

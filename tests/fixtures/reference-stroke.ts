@@ -4,7 +4,7 @@ import type { Pixels } from '../../src/maps.ts';
 import { texelWeights } from '../../src/uv-padding.ts';
 import type { UvTriangle } from '../../src/uv-padding.ts';
 export type Brush = {
-  tool: 'brush' | 'pencil' | 'eraser' | 'pick' | 'hand';
+  tool: 'brush' | 'eraser' | 'pick' | 'hand';
   size: number;
   opacity: number;
   color: string;
@@ -127,7 +127,7 @@ export class ReferenceStroke {
           sy = (.5 - screen.y * .5) * this.height;
         const dx = Math.abs(sx - cx) / r,
           dy = Math.abs(sy - cy) / r,
-          d = brush.tool === 'pencil' ? Math.max(dx, dy) : Math.hypot(dx, dy);
+          d = Math.hypot(dx, dy);
         if (d > 1) continue;
         const alpha = brush.opacity * (brush.tool === 'brush' ? Math.min(1, (1 - d) / Math.max(.001, 1 - brush.hardness)) : 1);
         const pi = y * w + x,

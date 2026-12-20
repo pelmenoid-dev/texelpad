@@ -55,14 +55,14 @@ function assertGpu(studio = s) {
   const gl = studio.renderer.getContext();
   studio.composer.render();
   expect(gl.getError() === gl.NO_ERROR, 'WebGL error while uploading resized maps');
-  expect(studio.material.map === studio.textures.diffuse && studio.material.specularMap === studio.textures.spec && studio.material.emissiveMap === studio.textures.glow, 'Material uses stale texture bindings');
+  expect(studio.material.map === studio.current.textures.diffuse && studio.material.specularMap === studio.current.textures.spec && studio.material.emissiveMap === studio.current.textures.glow, 'Material uses stale texture bindings');
   for (const kind of MAPS) {
     const reference = new THREE.CanvasTexture(canvasOf(studio.processed[kind]));
     reference.minFilter = reference.magFilter = THREE.NearestFilter;
     reference.generateMipmaps = false;
     reference.colorSpace = kind === 'diffuse' ? THREE.SRGBColorSpace : THREE.NoColorSpace;
     try {
-      const actual = sample(studio, studio.textures[kind]),
+      const actual = sample(studio, studio.current.textures[kind]),
         expected = sample(studio, reference);
       let mismatches = 0;
       for (let i = 0; i < actual.length; i++) if (actual[i] !== expected[i]) mismatches++;
@@ -221,6 +221,9 @@ async function run() {
         await new Promise(r => setTimeout(r, 50));
       }
       expect(studio, 'UI studio did not initialize');
+      studio.setMaterialMode('material');
+      frame.contentDocument!.querySelector<HTMLButtonElement>('button[aria-label="Pixelisation"]')!.click();
+      await new Promise(r => requestAnimationFrame(r));
       const slider = frame.contentDocument!.querySelector('[role="slider"][aria-label="Texels per pixel: slider"]');
       expect(slider, 'Grid slider missing');
       slider.dispatchEvent(new (frame.contentWindow as unknown as {

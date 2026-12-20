@@ -2,11 +2,33 @@ import * as THREE from 'three';
 import { blankMap, canvasOf, pixelsOf } from '../../src/maps';
 import type { MapKind, Pixels } from '../../src/maps';
 import type { Studio } from '../../src/studio';
+import { PaintObject, prepareModel } from '../../src/paint-object';
+
+// Synthetic fixtures can have several meshes sharing one painted atlas.
+export function setTestModel(studio: Studio, root: THREE.Object3D, normalize = true) {
+  const item = new PaintObject(studio.modelName, studio.maps, studio.history);
+  Object.assign(item.processing, studio.processing);
+  try {
+    if (normalize) {
+      const group = new THREE.Group();
+      group.applyMatrix4(prepareModel(root).normalize);
+      group.add(root);
+      root = group;
+    }
+    item.setGeometry(root);
+    studio.installObjects([item], 0);
+  } catch (error) {
+    item.dispose();
+    throw error;
+  }
+}
+
 export function seedTestModel(studio: Studio) {
   studio.newProject();
-  studio.setModel(demoModel());
-  studio.maps = demoMaps();
-  studio.modelName = 'Test model';
+  studio.setMaterialMode('material');
+  setTestModel(studio, demoModel());
+  studio.current.maps = demoMaps();
+  studio.current.modelName = 'Test model';
   studio.refresh();
   studio.frameModel();
   studio.dirty = false;

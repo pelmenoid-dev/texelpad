@@ -1,53 +1,73 @@
 import * as THREE from 'three';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { TransformEntry } from './transform-entry';
+import type { TransformMode } from './transform-entry';
+import { ViewNavigation } from './navigation';
+import type { Axis } from './navigation';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { canvasOf, processMap, gridSize, defaults, MAPS, History, copyPixels, blankMap, readMap } from './maps';
-import type { MapKind, Pixels, Processing } from './maps';
+import { MAPS, copyPixels, readMap } from './maps';
+import { editOrder, recordEdit } from './edit-order';
+import type { ColorAdjustments, MapKind, MaterialMode, Pixels, Processing } from './maps';
 import { ProjectedStroke } from './projection';
 import type { Brush, StrokeProjection } from './projection';
 import { StrokeQueue } from './stroke-queue';
 import { TextureStroke, textureRect } from './texture-stroke';
 import type { TextureRect } from './texture-stroke';
 import { GpuPainter, GpuStroke } from './gpu-paint';
-import { installSurfaceLook } from './surface-look';
-import { buildUvPadding, paddedIndex, padUvGutters } from './uv-padding';
-import type { UvPadding } from './uv-padding';
+import { paddedIndex } from './uv-padding';
+import { importObjects, PaintObject, placeImportedObjects, projectByteLimit } from './paint-object';
+import { importProjectObjects } from './project';
 import { createDiffusePalette, createGrayPalettes, grayHex, isPaletteColor } from './palettes';
-import { disposeModelResources } from './model-resources';
+export type ViewportMode = 'paint' | 'translate' | 'rotate' | 'scale';
+type Removal = {
+  item: PaintObject;
+  index: number;
+  selected: boolean;
+  mode: ViewportMode;
+  split: boolean;
+  empty?: PaintObject;
+};
+
 const defaultBrush: Brush = {
-  tool: 'pencil',
+  tool: 'brush',
   size: 24,
   opacity: 1,
   color: '#e9aa72',
   value: .75,
   hardness: .65
 };
-const blankMaps = () => ({
-  diffuse: blankMap('diffuse'),
-  spec: blankMap('spec'),
-  glow: blankMap('glow')
-});
 export class Studio {
   scene = new THREE.Scene();
   grid = new THREE.GridHelper(12, 24, 0xb4afbe, 0xd3d0d9);
   camera = new THREE.PerspectiveCamera(38, 1, .01, 100);
   renderer: THREE.WebGLRenderer;
   controls: OrbitControls;
+  readonly navigation: ViewNavigation;
   composer: EffectComposer;
   bloom: UnrealBloomPass;
-  material = new THREE.MeshPhongMaterial({
-    color: 0xffffff,
-    specular: 0xffffff,
-    shininess: 65,
-    transparent: true,
-    alphaTest: .015,
-    side: THREE.DoubleSide,
-    emissive: 0xffffff,
-    emissiveIntensity: 1.5
-  });
+  readonly transform: TransformControls;
+  mode: ViewportMode = 'paint';
+  objects: PaintObject[] = [];
+  current = new PaintObject();
+  // The same texture tools work with an empty document and a selected object.
+  get model() { return this.current.model; }
+  get meshes() { return this.current.meshes; }
+  get material() { return this.current.material; }
+  get maps() { return this.current.maps; }
+  get history() { return this.current.history; }
+  get modelName() { return this.current.modelName; }
+  get processing() { return this.current.processing; }
+  get processed() { return this.current.processed; }
+  get visibleMeshes() {
+    return this.objects.flatMap(item => item.model.visible ? item.meshes : []);
+  }
+  private get targets() {
+    return this.objects.length ? this.objects : [this.current];
+  }
   wireframe = new THREE.Group();
   private wireMaterial = new THREE.MeshBasicMaterial({
     color: 0x000000,
@@ -62,22 +82,10 @@ export class Studio {
     source: THREE.Mesh;
     overlay: THREE.Mesh;
   }[] = [];
-  private surfaceLook = installSurfaceLook(this.material);
-  private paddingCache = new Map<string, UvPadding>();
-  model: THREE.Object3D = new THREE.Group();
-  meshes: THREE.Mesh[] = [];
-  maps = blankMaps();
-  processed = {} as Record<MapKind, Pixels>;
-  canvases = {} as Record<MapKind, HTMLCanvasElement>;
-  textures = {} as Record<MapKind, THREE.CanvasTexture>;
-  processing: Processing = {
-    ...defaults
-  };
+  materialMode: MaterialMode = 'color';
+  adjustmentTool?: 'pixelisation' | 'colors';
   active: MapKind = 'diffuse';
   uvVisible = false;
-  history = new History();
-  modelName = 'Untitled';
-  triangles = 0;
   brush: Brush = {
     ...defaultBrush
   };
@@ -88,7 +96,6 @@ export class Studio {
   get dirty() { return this.documentDirty || this.stroke instanceof GpuStroke && this.stroke.changed; }
   set dirty(value: boolean) { this.documentDirty = value; }
   view: 'material' | 'map' = 'material';
-  unpaintableMeshes = 0;
   renderMode: 'lit' | 'unlit' = 'lit';
   palette = createDiffusePalette();
   grayPalettes = createGrayPalettes();
@@ -155,9 +162,27 @@ export class Studio {
       minFilter: THREE.LinearMipmapLinearFilter
     });
     this.updateEnvironment();
-    this.material.envMap = this.envTarget.texture;
-    this.material.combine = THREE.AddOperation;
-    this.material.reflectivity = .2;
+    this.current.material.envMap = this.envTarget.texture;
+    const canvas = this.renderer.domElement;
+    // Register the gizmo first so it can claim a handle before orbit/pan.
+    this.transform = new TransformControls(this.camera, canvas);
+    this.transform.enabled = false;
+    this.transform.addEventListener('mouseDown', () => this.beginTransform());
+    this.transform.addEventListener('mouseUp', () => this.endTransform());
+    this.scene.add(this.transform.getHelper());
+    this.transform.addEventListener('dragging-changed', () => {
+      this.controls.enabled = !this.transform.dragging;
+    });
+    this.transform.addEventListener('objectChange', () => this.handleTransform());
+    const select = (e: PointerEvent) => {
+      if (this.mode === 'paint' || e.button !== 0 || !e.isPrimary || this.transform.dragging) return;
+      const rect = canvas.getBoundingClientRect();
+      const hit = this.hitTest(e.clientX - rect.left, e.clientY - rect.top);
+      const item = this.objects.find(o => o.meshes.some(m => m === hit?.object));
+      if (item) this.selectObject(item);
+    };
+    canvas.addEventListener('pointerdown', select);
+    this.cleanups.push(() => canvas.removeEventListener('pointerdown', select));
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = .15;
@@ -170,10 +195,15 @@ export class Studio {
       ONE: THREE.TOUCH.ROTATE,
       TWO: THREE.TOUCH.DOLLY_PAN
     };
-    this.controls.minDistance = .7;
-    this.controls.maxDistance = 20;
+    this.controls.minDistance = .04;
+    this.controls.maxDistance = 1000;
     this.composer = new EffectComposer(this.renderer);
-    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    const renderPass = new RenderPass(this.scene, this.camera);
+    this.composer.addPass(renderPass);
+    this.navigation = new ViewNavigation(this, camera => {
+      renderPass.camera = camera;
+      this.transform.camera = camera;
+    });
     this.bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), .25, .25, 1.1);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
@@ -236,6 +266,34 @@ export class Studio {
       profile.dispose();
     }
   }
+  // The split layout can make the viewport taller than it is wide. Keep the
+  // same framing on the shorter side without saving a layout-specific zoom.
+  private unsplitZoom?: number;
+  get hasTexture() { return !this.maps[this.active].placeholder; }
+  get textureEditing() { return this.unsplitZoom !== undefined; }
+  get projectZoom() { return this.unsplitZoom ?? this.camera.zoom; }
+
+  private syncTextureTarget(kind = this.active) {
+    this.active = kind;
+    if (kind !== 'diffuse' && this.adjustmentTool === 'colors') this.adjustmentTool = undefined;
+    if (!this.hasTexture) this.setTextureEditing(false);
+  }
+
+  setTextureEditing(open: boolean) {
+    if (open === this.textureEditing || (open && !this.hasTexture)) return;
+    this.endStroke();
+    if (open) {
+      if (this.mode !== 'paint') this.setMode('paint');
+      this.unsplitZoom = this.camera.zoom;
+    } else {
+      this.camera.zoom = this.projectZoom;
+      this.unsplitZoom = undefined;
+      this.camera.updateProjectionMatrix();
+      this.navigation.update();
+    }
+    this.changed();
+  }
+
   resize() {
     const w = this.host.clientWidth,
       h = this.host.clientHeight;
@@ -243,8 +301,12 @@ export class Studio {
     const size = this.renderer.getSize(new THREE.Vector2());
     if (size.x === w && size.y === h && this.camera.aspect === w / h) return;
     if (this.stroke) this.endStroke();
+    // Keep handles easy to grab in the short mobile viewport.
+    this.transform.setSize(THREE.MathUtils.clamp(390 / h, .78, 1.6));
     this.camera.aspect = w / h;
+    if (this.unsplitZoom !== undefined) this.camera.zoom = this.unsplitZoom * Math.min(1, w / h);
     this.camera.updateProjectionMatrix();
+    this.navigation.update();
     this.renderer.setSize(w, h);
     this.composer.setSize(w, h);
   }
@@ -258,24 +320,46 @@ export class Studio {
       this.frameInterval = Math.min(interval, this.frameInterval + (interval - this.frameInterval) * .01);
     }
     this.lastFrameTime = time;
-    if (!this.stroke) this.controls.update();
+    if (!this.stroke && !this.transform.dragging && !this.transformEntry) this.controls.update();
     this.processPaint(performance.now() + Math.min(10, this.frameInterval * .75));
     this.flushPaint();
     if (this.wireframe.visible) this.syncWireframe();
     this.composer.render();
   };
-  frameModel() {
+  frameModel(keepAngle = false) {
+    this.finishEntry();
+    if (!keepAngle) this.navigation.setProjection(false);
     if (this.stroke) this.endStroke();
-    this.camera.position.set(4.1, 2.8, 5.6);
-    this.controls.target.set(0, 1.5, 0);
+    const box = new THREE.Box3();
+    for (const item of this.objects) if (item.model.visible) box.expandByObject(item.model);
+    const target = new THREE.Vector3(0, 1.5, 0), eye = new THREE.Vector3(4.1, 2.8, 5.6).sub(target);
+    if (keepAngle) eye.subVectors(this.camera.position, this.controls.target);
+    if (!box.isEmpty()) {
+      box.getCenter(target);
+      const direction = eye.clone().normalize();
+      const right = new THREE.Vector3().crossVectors(this.camera.up, direction).normalize();
+      const up = new THREE.Vector3().crossVectors(direction, right);
+      const slope = Math.tan(THREE.MathUtils.degToRad(this.camera.getEffectiveFOV() / 2));
+      // Fit the actual bounds, including a single model scaled below its import size.
+      let distance = this.controls.minDistance;
+      for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) {
+        const p = new THREE.Vector3(x, y, z).sub(target);
+        const radius = Math.max(Math.abs(p.dot(right)) / this.camera.aspect, Math.abs(p.dot(up)));
+        distance = Math.max(distance, p.dot(direction) + radius * 1.2 / slope);
+      }
+      eye.setLength(distance);
+      this.camera.far = Math.max(100, distance * 4);
+      this.camera.updateProjectionMatrix();
+    }
+    this.controls.maxDistance = Math.max(1000, eye.length() * 2);
+    this.controls.target.copy(target);
+    this.camera.position.copy(target).add(eye);
     this.controls.update();
   }
   setWireframeVisible(visible: boolean) {
     this.wireframe.visible = visible;
     this.grid.visible = true;
-    this.material.polygonOffset = visible;
-    this.material.polygonOffsetFactor = 1;
-    this.material.polygonOffsetUnits = 1;
+    this.updateMaterial();
     this.dirty = true;
     this.changed();
   }
@@ -298,7 +382,8 @@ export class Studio {
   }
   private rebuildWireframe() {
     // Separate scene overlays share source geometry; painting and project serialization use only the original meshes.
-    this.wireMeshes = this.meshes.map(source => {
+    this.wireframe.clear();
+    this.wireMeshes = this.objects.flatMap(item => item.meshes).map(source => {
       const overlay = source.clone(false);
       overlay.name = `Wireframe: ${source.name}`;
       overlay.material = this.wireMaterial;
@@ -315,7 +400,17 @@ export class Studio {
     });
     this.syncWireframe();
   }
+  toggleAdjustmentTool(tool: 'pixelisation' | 'colors') {
+    if (tool === 'colors' && this.active !== 'diffuse') return;
+    this.cancelColorPick();
+    this.endStroke();
+    // Keep the last brush available while adjusting the preview.
+    this.adjustmentTool = this.adjustmentTool === tool ? undefined : tool;
+    this.changed();
+  }
   setTool(tool: Brush['tool']) {
+    this.adjustmentTool = undefined;
+    if (this.mode !== 'paint') this.setMode('paint');
     if (this.colorPick && tool !== 'pick') {
       const pending = this.colorPick;
       this.colorPick = undefined;
@@ -340,9 +435,10 @@ export class Studio {
     this.changed();
   }
   pickColorOnce(accept: (color: string) => void, cancel: () => void) {
+    if (this.mode !== 'paint') this.setMode('paint');
     this.cancelColorPick(false);
     this.colorPick = {
-      tool: this.brush.tool === 'pick' ? 'pencil' : this.brush.tool,
+      tool: this.brush.tool === 'pick' ? 'brush' : this.brush.tool,
       accept,
       cancel
     };
@@ -350,10 +446,11 @@ export class Studio {
   }
   cancelColorPick(notify = true) {
     const pending = this.colorPick;
-    if (!pending) return;
+    if (!pending) return false;
     this.colorPick = undefined;
     this.setTool(pending.tool);
     if (notify) pending.cancel();
+    return true;
   }
   private replacePalette(kind: MapKind, colors: string[]) {
     if (kind === 'diffuse') this.palette = colors;else this.grayPalettes = {
@@ -384,6 +481,16 @@ export class Studio {
     this.dirty = true;
     this.changed();
   }
+  setMaterialMode(mode: MaterialMode) {
+    if (mode === this.materialMode) return;
+    this.cancelColorPick(false);
+    this.endStroke();
+    this.materialMode = mode;
+    if (mode === 'color') this.syncTextureTarget('diffuse');
+    this.updateMaterial();
+    this.dirty = true;
+    this.changed();
+  }
   setRenderMode(mode: 'lit' | 'unlit') {
     this.endStroke();
     this.renderMode = mode;
@@ -393,62 +500,38 @@ export class Studio {
   }
   updateMaterial() {
     this.rotation.rotation.y = THREE.MathUtils.degToRad(this.lightAngle);
-    this.material.shininess = 65;
-    this.material.specular.setScalar(1);
-    this.surfaceLook.setSpecularStrength(this.specStrength);
-    this.material.envMapRotation.y = this.rotation.rotation.y;
-    this.material.emissiveIntensity = this.glowStrength;
     const lit = this.renderMode === 'lit';
-    this.surfaceLook.setUnlit(!lit);
-    this.bloom.enabled = lit;
-    for (const mesh of this.meshes) {
-      mesh.castShadow = lit;
-      mesh.receiveShadow = lit;
+    const full = this.materialMode === 'material';
+    this.bloom.enabled = lit && full;
+    for (const item of this.targets) {
+      const { material, surfaceLook, meshes } = item;
+      item.bindMaps(this.displayMap, full);
+      material.polygonOffset = this.wireframe.visible;
+      material.polygonOffsetFactor = material.polygonOffsetUnits = 1;
+      surfaceLook.setSpecularStrength(full ? this.specStrength : 0);
+      surfaceLook.setUnlit(!lit);
+      material.envMapRotation.y = this.rotation.rotation.y;
+      material.emissiveIntensity = full ? this.glowStrength : 0;
+      for (const mesh of meshes) {
+        mesh.castShadow = lit;
+        mesh.receiveShadow = lit;
+      }
     }
-  }
-  private uvPadding(kind: MapKind) {
-    const p = this.maps[kind],
-      key = `${p.width}:${p.height}`;
-    let padding = this.paddingCache.get(key);
-    if (!padding) {
-      padding = buildUvPadding(this.meshes, p.width, p.height);
-      if (this.paddingCache.size >= 3) this.paddingCache.delete(this.paddingCache.keys().next().value!);
-      this.paddingCache.set(key, padding);
-    }
-    return padding;
   }
   sourceForExport(kind: MapKind) {
-    const [w, h] = gridSize(this.maps.diffuse.width, this.maps.diffuse.height, this.processing.enabled ? this.processing.texels : 1);
-    return padUvGutters(this.maps[kind], this.uvPadding(kind), w, h);
+    return this.current.sourceForExport(kind);
+  }
+  private get displayMap() {
+    return this.view === 'material' ? 'diffuse' : this.active;
   }
   refresh(only?: MapKind) {
-    for (const kind of only ? [only] : MAPS) {
-      const pixels = processMap(this.maps[kind], this.maps.diffuse.width, this.maps.diffuse.height, this.processing, this.processing.enabled ? this.uvPadding(kind) : undefined);
-      const canvas = this.canvases[kind];
-      // WebGL texture storage is immutable after upload. Check the old canvas
-      // size before canvasOf resizes it; needsUpdate alone cannot resize the GPU.
-      const resize = !this.textures[kind] || !canvas || canvas.width !== pixels.width || canvas.height !== pixels.height;
-      if (resize) this.textures[kind]?.dispose();
-      this.processed[kind] = pixels;
-      this.canvases[kind] = canvasOf(pixels, canvas);
-      if (resize) {
-        const texture = new THREE.CanvasTexture(this.canvases[kind]);
-        texture.magFilter = THREE.NearestFilter;
-        texture.minFilter = THREE.NearestFilter;
-        texture.generateMipmaps = false;
-        texture.colorSpace = kind === 'diffuse' ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-        this.textures[kind] = texture;
-      }
-      this.textures[kind].needsUpdate = true;
-      for (const listener of this.textureListeners) listener(kind, pixels);
-    }
-    const map = this.textures[this.view === 'material' ? 'diffuse' : this.active];
-    const rebind = this.material.map !== map || this.material.specularMap !== this.textures.spec || this.material.emissiveMap !== this.textures.glow;
-    this.material.map = map;
-    this.material.specularMap = this.textures.spec;
-    this.material.emissiveMap = this.textures.glow;
-    if (rebind) this.material.needsUpdate = true;
+    this.current.refresh(only);
+    this.notifyTextures(only);
     this.updateMaterial();
+  }
+  private notifyTextures(only?: MapKind) {
+    for (const kind of only ? [only] : MAPS)
+      for (const listener of this.textureListeners) listener(kind, this.processed[kind]);
   }
   subscribeTexture(kind: MapKind, draw: (pixels: Pixels) => void) {
     const listener = (updated: MapKind, pixels: Pixels) => {
@@ -460,7 +543,7 @@ export class Studio {
   private paintSampling() {
     const source = this.maps[this.active], processed = this.processed[this.active];
     const { width, height } = processed, sampling = new Uint32Array(width * height);
-    const padding = this.processing.enabled ? this.uvPadding(this.active) : undefined;
+    const padding = this.processing.enabled ? this.current.uvPadding(this.active) : undefined;
     const rx = Math.ceil(source.width / width), ry = Math.ceil(source.height / height);
     for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
       const sx = Math.min(source.width - 1, Math.floor((x + .5) / width * source.width));
@@ -475,7 +558,7 @@ export class Studio {
     const source = this.maps[this.active], { width, height, indices: sampling } = this.paintSampling();
     try {
       if (rect) return this.gpuPainter.beginTexture(source, rect, sampling, width, height, this.active !== 'diffuse', this.processing);
-      return this.gpuPainter.begin(source, this.meshes, this.camera, this.host.clientWidth, this.host.clientHeight, sampling, width, height, this.active !== 'diffuse', this.processing);
+      return this.gpuPainter.begin(source, this.meshes, this.navigation.camera, this.host.clientWidth, this.host.clientHeight, sampling, width, height, this.active !== 'diffuse', this.processing, this.visibleMeshes);
     } catch {
       this.gpuPainter.disable();
       this.warn('GPU painting could not start. Painting will use the CPU until the graphics context is restored.');
@@ -488,46 +571,38 @@ export class Studio {
     this.refresh();
     this.changed();
   }
+  setColors(colors: ColorAdjustments) {
+    this.endStroke();
+    if (colors.brightness || colors.contrast || colors.saturation) this.processing.colors = colors;
+    else delete this.processing.colors;
+    this.dirty = true;
+    this.refresh('diffuse');
+    this.changed();
+  }
   setUvVisible(visible: boolean) {
     this.uvVisible = visible;
     this.dirty = true;
     this.changed();
   }
   selectMap(kind: MapKind) {
+    if (this.materialMode === 'color' && kind !== 'diffuse') return;
     this.cancelColorPick(false);
     this.endStroke();
-    this.active = kind;
+    this.syncTextureTarget(kind);
     this.dirty = true;
-    if (this.view === 'map') {
-      this.material.map = this.textures[kind];
-      this.material.needsUpdate = true;
-    }
+    if (this.view === 'map') this.updateMaterial();
     this.changed();
   }
-  clearModel() {
-    this.cancelColorPick(false);
-    this.endStroke();
-    this.disposeModel();
-    this.paddingCache.clear();
-    this.model = new THREE.Group();
-    this.meshes = [];
-    this.triangles = 0;
-    this.unpaintableMeshes = 0;
-    this.cursor(0, 0, false);
-  }
   newProject() {
-    this.clearModel();
-    this.modelName = 'Untitled';
-    this.maps = blankMaps();
-    this.history.clear();
+    this.setTextureEditing(false);
+    this.installObjects([new PaintObject()], 0);
+    this.scaleLocked = true;
     this.palette = createDiffusePalette();
     this.grayPalettes = createGrayPalettes();
-    this.processing = {
-      ...defaults
-    };
     this.brush = {
       ...defaultBrush
     };
+    this.materialMode = 'color';
     this.active = 'diffuse';
     this.uvVisible = false;
     this.view = 'material';
@@ -536,7 +611,8 @@ export class Studio {
     this.specStrength = .7;
     this.glowStrength = 1.5;
     this.setWireframeVisible(false);
-    this.setTool('pencil');
+    this.setTool('brush');
+    this.navigation.setProjection(false);
     this.camera.up.set(0, 1, 0);
     this.camera.fov = 38;
     this.camera.near = .01;
@@ -553,135 +629,334 @@ export class Studio {
     this.dirty = false;
     this.changed();
   }
-  setModel(object: THREE.Object3D, normalize = true) {
-    const meshes: THREE.Mesh[] = [];
-    let triangles = 0,
-      paintableMeshes = 0;
-    object.traverse(o => {
-      if (o instanceof THREE.Mesh) {
-        let uv = o.geometry.getAttribute('uv');
-        const pos = o.geometry.getAttribute('position');
-        if (!pos || pos.itemSize !== 3 || pos.count < 3) throw new Error('A mesh has invalid vertex positions.');
-        for (let i = 0; i < pos.count; i++) if (![pos.getX(i), pos.getY(i), pos.getZ(i)].every(Number.isFinite)) throw new Error('A mesh has invalid vertex positions.');
-        const index = o.geometry.index,
-          count = index?.count ?? pos.count;
-        if (index && (index.itemSize !== 1 || !(index.array instanceof Uint8Array || index.array instanceof Uint16Array || index.array instanceof Uint32Array))) throw new Error('A mesh has invalid triangle indices.');
-        if (count < 3 || count % 3 !== 0) throw new Error('A mesh has incomplete triangles.');
-        if (index) for (let i = 0; i < index.count; i++) {
-          const vertex = index.getX(i);
-          if (!Number.isInteger(vertex) || vertex < 0 || vertex >= pos.count) throw new Error('A mesh has invalid triangle indices.');
-        }
-        if (!uv || uv.count !== pos.count) {
-          uv = new THREE.BufferAttribute(new Float32Array(pos.count * 2), 2);
-          o.geometry.setAttribute('uv', uv);
-        }
-        if (uv.itemSize !== 2) throw new Error('The model contains invalid UV coordinates.');
-        let minU = Infinity,
-          minV = Infinity,
-          maxU = -Infinity,
-          maxV = -Infinity;
-        for (let i = 0; i < uv.count; i++) {
-          const u = uv.getX(i),
-            v = uv.getY(i);
-          if (!Number.isFinite(u) || !Number.isFinite(v)) throw new Error('The model contains invalid UV coordinates.');
-          minU = Math.min(minU, u);
-          minV = Math.min(minV, v);
-          maxU = Math.max(maxU, u);
-          maxV = Math.max(maxV, v);
-        }
-        if (minU < -.001 || minV < -.001 || maxU > 1.001 || maxV > 1.001) throw new Error('This version uses one 0–1 UV tile. Pack your UVs into this tile.');
-        let usable = false;
-        for (let t = 0; t < count; t += 3) {
-          const a = index ? index.getX(t) : t,
-            b = index ? index.getX(t + 1) : t + 1,
-            c = index ? index.getX(t + 2) : t + 2;
-          const area = (uv.getX(b) - uv.getX(a)) * (uv.getY(c) - uv.getY(a)) - (uv.getY(b) - uv.getY(a)) * (uv.getX(c) - uv.getX(a));
-          if (Math.abs(area) > 1e-10) {
-            usable = true;
-            break;
-          }
-        }
-        if (usable) paintableMeshes++;
-        meshes.push(o);
-        triangles += (o.geometry.index?.count ?? pos.count) / 3;
-      }
-    });
-    if (!meshes.length) throw new Error('No model geometry was found in this file.');
-    if (!paintableMeshes) throw new Error('The model has no usable UVs. Unwrap it in a 3D editor first.');
-    if (triangles > 200000) throw new Error('Use a model with no more than 200,000 triangles.');
-    const box = new THREE.Box3().setFromObject(object),
-      size = box.getSize(new THREE.Vector3()),
-      center = box.getCenter(new THREE.Vector3()),
-      scale = 3 / Math.max(size.x, size.y, size.z);
-    if (!Number.isFinite(scale) || scale <= 0) throw new Error('The model has no measurable size.');
+  // Build and validate a complete replacement before releasing the current scene.
+  installObjects(items: PaintObject[], selected: number) {
+    for (const item of items) {
+      item.material.envMap = this.envTarget.texture;
+      item.refresh();
+    }
     this.cancelColorPick(false);
     this.endStroke();
+    this.setMode('paint');
     this.disposeModel();
-    this.paddingCache.clear();
-    this.model = normalize ? new THREE.Group() : object;
-    if (normalize) {
-      this.model.add(object);
-      this.model.scale.setScalar(scale);
-      this.model.position.copy(center).multiplyScalar(-scale);
-      this.model.position.y = -box.min.y * scale;
-    }
-    for (const m of meshes) {
-      const old = Array.isArray(m.material) ? m.material : [m.material];
-      for (const mat of old) if (mat !== this.material) {
-        for (const value of Object.values(mat)) if (value instanceof THREE.Texture) value.dispose();
-        mat.dispose();
-      }
-      m.material = this.material;
-      m.castShadow = true;
-      m.receiveShadow = true;
-    }
-    this.meshes = meshes;
-    this.triangles = triangles;
-    this.unpaintableMeshes = meshes.length - paintableMeshes;
-    this.scene.add(this.model);
-    this.model.updateMatrixWorld(true);
+    this.current = items[selected];
+    this.objects = items.filter(item => item.meshes.length);
+    this.syncTextureTarget();
+    for (const item of this.objects) this.scene.add(item.model);
     this.rebuildWireframe();
+    this.updateMaterial();
+    this.notifyTextures();
+    this.cursor(0, 0, false);
   }
-  async loadModel(file: File) {
-    const replacingModel = this.meshes.length > 0;
-    if (file.size > 100 * 1024 * 1024) throw new Error('The model must be smaller than 100 MB.');
-    const ext = file.name.split('.').pop()?.toLowerCase();
-    let object: THREE.Object3D;
-    if (ext === 'obj') {
-      const {
-        OBJLoader
-      } = await import('three/addons/loaders/OBJLoader.js');
-      object = new OBJLoader().parse(await file.text());
-    } else if (ext === 'fbx') {
-      const {
-        FBXLoader
-      } = await import('three/addons/loaders/FBXLoader.js');
-      const manager = new THREE.LoadingManager();
-      manager.setURLModifier(() => 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==');
-      object = new FBXLoader(manager).parse(await file.arrayBuffer(), '');
-    } else throw new Error('Choose an OBJ or FBX with UVs.');
+  async importModels(files: File[]) {
+    if (!files.length) return;
+    this.endStroke();
+    const existing = this.objects;
+    const keepAngle = existing.length > 0 || files.some(file => /\.pxwork$/i.test(file.name));
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
+    right.y = 0;
+    if (!keepAngle || right.lengthSq() < 1e-8) right.set(1, 0, 0);
+    right.normalize();
+    const added: PaintObject[] = [];
+    let available = projectByteLimit - existing.reduce((n, item) => n + item.projectBytes, 0);
+    let prepared = !this.objects.length;
+    let selected = 0;
     try {
-      this.setModel(object);
-    } catch (e) {
-      disposeModelResources(object, this.material);
-      throw e;
+      for (const file of files) {
+        const project = /\.pxwork$/i.test(file.name);
+        const items = project ? await importProjectObjects(file) : await importObjects(file, available);
+        const previous = [...existing, ...added];
+        added.push(...items);
+        // Raw geometry starts with a copy of the current grid. Project objects
+        // already own the settings that produced their saved appearance.
+        if (!project) for (const item of items) {
+          Object.assign(item.processing, this.processing);
+          // Only the first model that takes over a prepared texture inherits its corrections.
+          if (!prepared || item !== items[0]) delete item.processing.colors;
+        }
+        // Only a raw model needs a texture set from the empty document.
+        if (prepared && !project) {
+          items[0].maps = this.maps;
+          items[0].history = this.history;
+          prepared = false;
+        }
+        available -= items.reduce((n, item) => n + item.projectBytes, 0);
+        if (available < 0) throw Error('The combined maps and history exceed the 512 MB project limit. Import fewer objects.');
+        placeImportedObjects(items, previous, right);
+      }
+      selected = Math.max(0, added.findIndex(item => item.model.visible));
+      if (existing.length) {
+        for (const item of added) {
+          item.material.envMap = this.envTarget.texture;
+          item.refresh();
+        }
+      } else {
+        this.installObjects(added, selected);
+      }
+    } catch (error) {
+      for (const item of added) item.dispose();
+      throw error;
     }
-    this.modelName = file.name;
-    if (replacingModel) {
-      this.palette = createDiffusePalette();
-      this.grayPalettes = createGrayPalettes();
-      this.maps = blankMaps();
-      this.history.clear();
+    if (existing.length) {
+      this.clearRemovalRedo();
+      this.objects.push(...added);
+      for (const item of added) this.scene.add(item.model);
+      this.rebuildWireframe();
+      this.updateMaterial();
+      this.selectObject(added[selected]);
     }
     this.dirty = true;
-    this.refresh();
-    this.frameModel();
+    this.frameModel(keepAngle);
     this.changed();
-    if (this.unpaintableMeshes) this.warn(`${this.unpaintableMeshes} meshes have no usable UVs and can only be viewed.`);
+    const unpaintable = added.reduce((n, item) => n + item.unpaintableMeshes, 0);
+    if (unpaintable) this.warn(`${unpaintable} meshes have no usable UVs and can only be viewed.`);
+  }
+  selectObject(item: PaintObject) {
+    if (!this.objects.includes(item) || this.current === item) return;
+    this.cancelColorPick();
+    this.endStroke();
+    this.finishEntry();
+    this.transform.pointerUp(null);
+    this.endTransform();
+    this.current = item;
+    this.syncTextureTarget();
+    this.syncTransform();
+    this.notifyTextures();
+    this.dirty = true;
+    this.changed();
+  }
+  setVisible(item: PaintObject, visible: boolean) {
+    if (!this.objects.includes(item)) return;
+    this.endStroke();
+    this.finishEntry();
+    item.model.visible = visible;
+    this.syncTransform();
+    this.syncWireframe();
+    this.dirty = true;
+    this.changed();
+  }
+  private removals: { past: Removal[]; future: Removal[] } = { past: [], future: [] };
+
+  private clearRemovalRedo() {
+    // The restored models are live. Only the temporary empty documents are detached.
+    for (const step of this.removals.future) step.empty?.dispose();
+    this.removals.future.length = 0;
+  }
+
+  nextRemoval(side: 'past' | 'future') {
+    const step = this.removals[side].at(-1);
+    return step && editOrder(step) > editOrder(this.editHistory[side].at(-1)) ? step : undefined;
+  }
+
+  removeObject(item: PaintObject) {
+    const index = this.objects.indexOf(item);
+    if (index < 0 || this.transform.dragging) return;
+    this.cancelColorPick();
+    this.endStroke();
+    this.finishEntry();
+    this.endTransform();
+    this.clearRemovalRedo();
+    this.detachObject({ item, index, selected: this.current === item, mode: this.mode, split: this.textureEditing });
+  }
+
+  private detachObject(step: Removal) {
+    const { item } = step;
+    this.objects.splice(this.objects.indexOf(item), 1);
+    item.model.removeFromParent();
+    if (!this.objects.length) {
+      this.mode = 'paint';
+      this.current = step.empty ?? new PaintObject();
+      step.empty = undefined;
+      this.current.material.envMap = this.envTarget.texture;
+      this.current.refresh();
+    } else if (this.current === item) {
+      this.current = this.objects.find(other => other.model.visible) ?? this.objects[0];
+    }
+    item.releasePreviews();
+    const { past } = this.removals;
+    past.push(recordEdit(step));
+    // Bound the undo stack by count and by the same byte budget as a scene.
+    let bytes = past.reduce((sum, entry) => sum + entry.item.projectBytes, 0);
+    while (past.length > 30 || (past.length > 1 && bytes > projectByteLimit)) {
+      const discarded = past.shift()!.item;
+      bytes -= discarded.projectBytes;
+      discarded.dispose();
+    }
+    this.syncSceneAfterRemoval();
+  }
+
+  private restoreObject(step: Removal) {
+    step.item.refresh();
+    this.removals.past.pop();
+    if (!this.objects.length) {
+      step.empty = this.current;
+      step.empty.releasePreviews();
+    }
+    this.objects.splice(step.index, 0, step.item);
+    this.scene.add(step.item.model);
+    if (step.selected) {
+      this.current = step.item;
+      this.mode = step.mode;
+    }
+    this.removals.future.push(recordEdit(step));
+    this.syncSceneAfterRemoval();
+    if (step.selected && step.split && !this.textureEditing && this.hasTexture) {
+      this.setTextureEditing(true);
+      this.setMode(step.mode);
+    }
+  }
+
+  private syncSceneAfterRemoval() {
+    this.gpuPainter.clearSurface();
+    this.strokeProjection = undefined;
+    this.syncTextureTarget();
+    this.syncTransform();
+    this.rebuildWireframe();
+    this.updateMaterial();
+    this.notifyTextures();
+    this.dirty = true;
+    this.changed();
+  }
+
+  setMode(mode: ViewportMode) {
+    if (mode !== 'paint' && !this.meshes.length) return;
+    this.cancelColorPick();
+    this.endStroke();
+    this.finishEntry();
+    this.endTransform();
+    this.mode = mode;
+    this.syncTransform();
+    this.changed();
+  }
+  private syncTransform() {
+    this.cursor(0, 0, false);
+    this.transform.pointerUp(null);
+    this.transform.detach();
+    this.transform.enabled = this.mode !== 'paint' && this.model.visible;
+    if (this.mode !== 'paint' && this.transform.enabled) {
+      this.transform.setMode(this.mode);
+      this.transform.attach(this.model);
+    }
+    this.controls.mouseButtons.LEFT = this.mode === 'paint' && this.brush.tool === 'hand'
+      ? THREE.MOUSE.ROTATE : undefined as unknown as THREE.MOUSE;
+  }
+  // Numeric edits and handle drags share one starting scale and one undo step.
+  scaleLocked = true;
+  private scaleStart = new THREE.Vector3();
+  setScale(axis: Axis, value: number) {
+    if (this.scaleLocked) {
+      const base = this.transformStart ? this.scaleStart : this.model.scale;
+      this.scaleBy(base, value / base[axis]);
+    } else this.model.scale[axis] = value;
+    this.transformChanged();
+  }
+  private scaleBy(base: THREE.Vector3, factor: number) {
+    const min = .001 / Math.min(base.x, base.y, base.z);
+    const max = 1000 / Math.max(base.x, base.y, base.z);
+    this.model.scale.copy(base).multiplyScalar(THREE.MathUtils.clamp(factor, min, max));
+  }
+  private handleTransform() {
+    if (this.mode === 'scale' && this.scaleLocked && this.transformStart) {
+      // Plane handles change two components. Use the stronger drag so neither
+      // the untouched axis nor the smaller adjustment breaks the proportion.
+      let factor = 1;
+      for (const axis of ['x', 'y', 'z'] as const) {
+        const ratio = this.model.scale[axis] / this.scaleStart[axis];
+        if (Number.isFinite(ratio) && Math.abs(ratio - 1) > Math.abs(factor - 1)) factor = ratio;
+      }
+      this.scaleBy(this.scaleStart, factor);
+    }
+    this.transformChanged();
+  }
+
+  private lastPointer?: THREE.Vector2;
+  transformEntry?: TransformEntry;
+
+  startEntry(mode: TransformMode) {
+    if (!this.meshes.length || !this.model.visible || this.transform.dragging) return;
+    this.setMode(mode);
+    this.beginTransform();
+    this.transformEntry = new TransformEntry(mode, this.model, this.navigation.camera,
+      this.host.clientWidth, this.host.clientHeight, this.lastPointer?.clone());
+    this.changed();
+  }
+  typeTransform(key: string) {
+    // Preserve direct angle entry after selecting Rotate in the toolbar.
+    if (!this.transformEntry && this.mode === 'rotate' && /^[xyz0-9.,+-]$/.test(key)) this.startEntry('rotate');
+    if (!this.transformEntry?.type(key)) return false;
+    this.changed();
+    return true;
+  }
+  finishEntry(commit = true) {
+    const entry = this.transformEntry;
+    if (!entry) return;
+    this.transformEntry = undefined;
+    if (!commit || !entry.valid) {
+      entry.reset();
+      this.transformStart = undefined;
+    } else {
+      if (this.transformStart && !this.model.matrix.equals(this.transformStart)) this.dirty = true;
+      this.endTransform();
+    }
+    this.changed();
+  }
+  // Transform gestures have their own session history. Moving a handle
+  // should never undo a texture stroke or allocate a copy of a large map.
+  private transformStart?: THREE.Matrix4;
+  beginTransform() {
+    this.model.updateMatrix();
+    this.transformStart = this.model.matrix.clone();
+    this.scaleStart.copy(this.model.scale);
+  }
+  endTransform() {
+    const before = this.transformStart;
+    this.transformStart = undefined;
+    if (!before || this.model.matrix.equals(before)) return;
+    const history = this.current.transforms;
+    this.clearRemovalRedo();
+    history.past.push(recordEdit(before));
+    if (history.past.length > 60) history.past.shift();
+    history.future.length = 0;
+    this.changed();
+  }
+  get editHistory() {
+    if (this.mode !== 'paint') return this.current.transforms;
+    if (this.materialMode === 'material') return this.history;
+    return {
+      past: this.history.past.filter(c => c.kind === 'diffuse'),
+      future: this.history.future.filter(c => c.kind === 'diffuse')
+    };
+  }
+  private restoreTransform(redo: boolean) {
+    if (this.transform.dragging) return;
+    const { past, future } = this.current.transforms;
+    const snapshot = (redo ? future : past).pop();
+    if (!snapshot) return;
+    (redo ? past : future).push(recordEdit(this.model.matrix.clone()));
+    snapshot.decompose(this.model.position, this.model.quaternion, this.model.scale);
+    this.transformChanged();
+  }
+  transformChanged() {
+    // A zero scale would make both raycasting and the next scale drag singular.
+    for (const axis of ['x', 'y', 'z'] as const) {
+      const value = this.model.scale[axis];
+      this.model.scale[axis] = Number.isFinite(value) ? THREE.MathUtils.clamp(value, .001, 1000) : 1;
+    }
+    this.model.updateMatrixWorld(true);
+    this.dirty = true;
+    this.changed();
+  }
+  private hitTest(x: number, y: number) {
+    const ray = new THREE.Raycaster();
+    this.navigation.camera.updateMatrixWorld();
+    ray.setFromCamera(new THREE.Vector2(x / this.host.clientWidth * 2 - 1, 1 - y / this.host.clientHeight * 2), this.navigation.camera);
+    return ray.intersectObjects(this.visibleMeshes, false)[0];
   }
   async loadMap(file: File, kind: MapKind) {
     const next = await readMap(file, kind);
+    if (this.mode !== 'paint') this.setMode('paint');
     this.endStroke();
+    this.clearRemovalRedo();
     this.history.push({
       kind,
       before: copyPixels(this.maps[kind]),
@@ -694,33 +969,49 @@ export class Studio {
     this.changed();
   }
   undo() {
+    if (this.transformEntry) return this.finishEntry(false);
     this.endStroke();
-    const c = this.history.undo();
+    if (this.transform.dragging) return;
+    const removal = this.nextRemoval('past');
+    if (removal) {
+      this.cancelColorPick();
+      return this.restoreObject(removal);
+    }
+    if (this.mode !== 'paint') return this.restoreTransform(false);
+    const c = this.history.undo(this.materialMode === 'color' ? 'diffuse' : undefined);
     if (c) {
       this.maps[c.kind] = copyPixels(c.before);
-      this.active = c.kind;
+      this.syncTextureTarget(c.kind);
       this.dirty = true;
       this.refresh();
       this.changed();
     }
   }
   redo() {
+    if (this.transformEntry) return this.finishEntry(false);
     this.endStroke();
-    const c = this.history.redo();
+    if (this.transform.dragging) return;
+    const removal = this.nextRemoval('future');
+    if (removal) {
+      this.cancelColorPick();
+      this.removals.future.pop();
+      return this.detachObject(removal);
+    }
+    if (this.mode !== 'paint') return this.restoreTransform(true);
+    const c = this.history.redo(this.materialMode === 'color' ? 'diffuse' : undefined);
     if (c) {
       this.maps[c.kind] = copyPixels(c.after);
-      this.active = c.kind;
+      this.syncTextureTarget(c.kind);
       this.dirty = true;
       this.refresh();
       this.changed();
     }
   }
   sample(x: number, y: number) {
-    const ray = new THREE.Raycaster();
-    ray.setFromCamera(new THREE.Vector2(x / this.host.clientWidth * 2 - 1, 1 - y / this.host.clientHeight * 2), this.camera);
-    const uv = ray.intersectObjects(this.meshes, false)[0]?.uv;
-    if (!uv) return;
-    this.sampleUv(uv.x, uv.y);
+    if (!this.model.visible) return;
+    const hit = this.hitTest(x, y);
+    if (!hit?.uv || (this.objects.length > 1 && !this.meshes.some(m => m === hit.object))) return;
+    this.sampleUv(hit.uv.x, hit.uv.y);
   }
   private sampleUv(u: number, v: number) {
     const p = this.maps[this.active],
@@ -740,8 +1031,9 @@ export class Studio {
       const box = el.getBoundingClientRect();
       return { x: e.clientX - box.left, y: e.clientY - box.top, box };
     };
-    const down = (e: PointerEvent) => {
+    const begin = (e: PointerEvent) => {
       if (this.pointerId !== undefined || e.button !== 0 || !e.isPrimary || this.brush.tool === 'hand') return;
+      if (this.mode !== 'paint') this.setMode('paint');
       const { x, y, box } = local(e), pixels = this.processed[this.active];
       const rect = textureRect(box.width, box.height, pixels.width, pixels.height);
       if (x < rect.left || y < rect.top || x >= rect.left + rect.width || y >= rect.top + rect.height) return;
@@ -756,16 +1048,34 @@ export class Studio {
       this.controls.enabled = false;
       this.pointerId = e.pointerId;
       this.pointerElement = el;
-      el.setPointerCapture(e.pointerId);
+      if (e.pointerType !== 'touch') el.setPointerCapture(e.pointerId);
       this.strokeQueue = new StrokeQueue(this.stroke, this.active !== 'diffuse');
       this.strokeQueue.add(x, y, this.brush);
     };
+    // Defer a finger dab until the gesture resolves into a drag or tap.
+    // A pinch takes capture away from the canvas before any pixels change.
+    let pending: PointerEvent | undefined;
+    const down = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return begin(e);
+      if (!e.isPrimary || this.pointerId !== undefined) return;
+      el.setPointerCapture(e.pointerId);
+      pending = e;
+    };
     const move = (e: PointerEvent) => {
+      if (pending?.pointerId === e.pointerId) {
+        if (Math.hypot(e.clientX - pending.clientX, e.clientY - pending.clientY) < 4) return;
+        begin(pending);
+        pending = undefined;
+      }
       if (this.pointerElement !== el || this.pointerId !== e.pointerId) return;
       const { x, y } = local(e);
       this.strokeQueue?.add(x, y, this.brush);
     };
     const finish = (e: PointerEvent) => {
+      if (pending?.pointerId === e.pointerId) {
+        if (e.type === 'pointerup') begin(pending);
+        pending = undefined;
+      }
       if (this.pointerElement === el && this.pointerId === e.pointerId) this.endStroke();
     };
     const preventMenu = (e: Event) => e.preventDefault();
@@ -801,7 +1111,7 @@ export class Studio {
         e.stopImmediatePropagation();
         return;
       }
-      if (!this.meshes.length || e.button !== 0 || this.brush.tool === 'hand') return;
+      if (this.mode !== 'paint' || !this.model.visible || !this.meshes.length || e.button !== 0 || this.brush.tool === 'hand') return;
       e.stopImmediatePropagation();
       if (!e.isPrimary) return;
       const p = local(e);
@@ -812,7 +1122,7 @@ export class Studio {
       // Construct the stroke before taking ownership, so a setup failure
       // cannot leave orbit controls disabled or a pointer captured.
       try {
-        this.stroke = this.beginGpuStroke() ?? new ProjectedStroke(this.maps[this.active], this.meshes, this.camera, this.host.clientWidth, this.host.clientHeight, this.strokeProjection);
+        this.stroke = this.beginGpuStroke() ?? new ProjectedStroke(this.maps[this.active], this.meshes, this.navigation.camera, this.host.clientWidth, this.host.clientHeight, this.strokeProjection, this.visibleMeshes);
       } catch (error) {
         this.warn(`Could not start painting: ${String(error)}`);
         return;
@@ -830,7 +1140,11 @@ export class Studio {
     });
     on('pointermove', ((e: PointerEvent) => {
       const p = local(e);
-      this.cursor(p.x, p.y, this.meshes.length > 0 && this.brush.tool !== 'hand');
+      if (e.isPrimary && e.pointerType !== 'touch') {
+        this.lastPointer = p;
+        if (!e.buttons && this.transformEntry?.move(p)) this.changed();
+      }
+      this.cursor(p.x, p.y, this.mode === 'paint' && this.model.visible && this.meshes.length > 0 && this.brush.tool !== 'hand');
       if (this.pointerElement === el && this.pointerId === e.pointerId) this.strokeQueue?.add(p.x, p.y, this.brush);
     }) as EventListener);
     const finish = ((e: PointerEvent) => {
@@ -838,10 +1152,21 @@ export class Studio {
     }) as EventListener;
     on('pointerup', finish);
     on('pointercancel', finish);
+    const stopTransform = () => {
+      if (this.transform.dragging) this.transform.pointerUp(null);
+    };
+    on('pointercancel', stopTransform);
+    on('lostpointercapture', stopTransform);
+    window.addEventListener('blur', stopTransform);
+    this.cleanups.push(() => window.removeEventListener('blur', stopTransform));
     on('lostpointercapture', finish);
-    on('pointerleave', (() => this.cursor(0, 0, false)) as EventListener);
+    on('pointerleave', (() => {
+      this.lastPointer = undefined;
+      this.cursor(0, 0, false);
+    }) as EventListener);
     on('contextmenu', ((e: Event) => e.preventDefault()) as EventListener);
   }
+  get paintingStroke() { return this.stroke !== undefined; }
   get hasPendingPaint() { return this.strokeQueue?.pending ?? false; }
   private recoverGpuStroke(notify: boolean) {
     const gpu = this.stroke;
@@ -852,7 +1177,7 @@ export class Studio {
     gpu.pixels.data.set(gpu.base);
     const fallback = gpu.textureRect ? new TextureStroke(gpu.pixels, gpu.textureRect,
       { width: gpu.output.width, height: gpu.output.height, indices: gpu.sampling.image.data as Uint32Array })
-      : new ProjectedStroke(gpu.pixels, this.meshes, this.camera, this.host.clientWidth, this.host.clientHeight);
+      : new ProjectedStroke(gpu.pixels, this.meshes, this.navigation.camera, this.host.clientWidth, this.host.clientHeight, undefined, this.visibleMeshes);
     gpu.recover(fallback);
     gpu.dispose();
     this.stroke = fallback;
@@ -915,13 +1240,12 @@ export class Studio {
     } else this.flushPaint();
     if (this.stroke && this.strokeKind && this.stroke.changed) {
       const p = this.maps[this.strokeKind];
+      const before = { ...p, data: this.stroke.base };
+      delete p.placeholder;
+      this.clearRemovalRedo();
       this.history.push({
         kind: this.strokeKind,
-        before: {
-          width: p.width,
-          height: p.height,
-          data: this.stroke.base
-        },
+        before,
         after: copyPixels(p),
         label: this.brush.tool
       });
@@ -935,16 +1259,18 @@ export class Studio {
     this.pointerId = undefined;
     this.pointerElement = undefined;
     if (pointer !== undefined && el?.hasPointerCapture(pointer)) el.releasePointerCapture(pointer);
-    this.controls.enabled = true;
+    this.controls.enabled = !this.transform.dragging;
     this.changed();
   }
   private disposeModel() {
+    this.clearRemovalRedo();
+    for (const step of this.removals.past) step.item.dispose();
+    this.removals.past.length = 0;
     this.strokeProjection = undefined;
     this.gpuPainter.clearSurface();
     this.wireframe.clear();
     this.wireMeshes = [];
-    this.scene.remove(this.model);
-    disposeModelResources(this.model, this.material);
+    for (const item of this.targets) item.dispose();
   }
   dispose() {
     if (this.disposed) return;
@@ -961,7 +1287,11 @@ export class Studio {
     cancelAnimationFrame(this.frame);
     this.observer.disconnect();
     this.cleanups.forEach(f => f());
+    this.navigation.dispose();
     this.controls.dispose();
+    this.transform.detach();
+    this.scene.remove(this.transform.getHelper());
+    this.transform.dispose();
     this.disposeModel();
     this.scene.traverse(o => {
       if (o instanceof THREE.Mesh || o instanceof THREE.LineSegments) {
@@ -969,9 +1299,7 @@ export class Studio {
         for (const material of Array.isArray(o.material) ? o.material : [o.material]) material.dispose();
       }
     });
-    this.material.dispose();
     this.wireMaterial.dispose();
-    Object.values(this.textures).forEach(t => t.dispose());
     this.envTarget.dispose();
     this.light.shadow.dispose();
     this.fill.shadow.dispose();

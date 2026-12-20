@@ -1,3 +1,4 @@
+import { sceneChecks } from './objects.browser';
 import { reportResults } from './browser-report';
 import { seedTestModel } from './fixtures/demo.ts';
 async function run() {
@@ -41,7 +42,7 @@ async function run() {
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const empty = captureProject(s);
   await check('Startup is an empty project; blank projects save and reopen', async () => {
-    assert(!s.meshes.length && s.triangles === 0 && s.modelName === 'Untitled' && !s.dirty, 'Startup is not empty');
+    assert(!s.meshes.length && s.current.triangles === 0 && s.modelName === 'Untitled' && !s.dirty, 'Startup is not empty');
     assert(s.palette.length === 11 && new Set(s.palette).size === 11 && s.palette.includes(s.brush.color), 'Starter colors or selected brush color missing');
     s.addPaletteColor('#123456');
     s.setProcessing({
@@ -49,9 +50,74 @@ async function run() {
     });
     const saved = await decodeProject(await encodeProject(captureProject(s)));
     assert(saved.model === null, 'Empty project contains geometry');
+    assert(saved.editor.brush.tool === 'brush', 'Brush should be selected at startup');
+    saved.editor.brush.tool = 'pencil';
     seedTestModel(s);
     restoreProject(s, saved);
+    assert(s.brush.tool === 'brush' && equal(captureProject(s).maps, saved.maps), 'Legacy pencil conversion changed maps');
     assert(!s.meshes.length && equal(s.palette, [...defaultDiffuseColors, '#123456']) && s.processing.texels === 12, 'Empty project did not reopen');
+  });
+  await check('Texture editing follows imports, undo, blank maps, and saved projects without geometry', async () => {
+    const original = captureProject(s);
+    try {
+      s.setTextureEditing(true);
+      assert(!s.textureEditing && !s.hasTexture, 'A placeholder opened the split');
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 512;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#d4d4d4';
+      ctx.fillRect(0, 0, 512, 512);
+      const png = await new Promise(resolve => canvas.toBlob(resolve));
+      await s.loadMap(new File([png], 'flat.png'), 'diffuse');
+      const flat = captureProject(s);
+      restoreProject(s, await decodeProject(await encodeProject(flat)));
+      s.setTextureEditing(true);
+      assert(s.textureEditing, 'A loaded texture matching the initial fill was lost');
+      s.undo();
+      assert(!s.hasTexture && !s.textureEditing, 'Undo did not close the editor');
+      s.redo();
+      assert(s.hasTexture, 'Redo did not restore the texture');
+      for (const map of Object.values(flat.maps)) delete map.placeholder;
+      for (const change of flat.history.past) {
+        delete change.before.placeholder;
+        delete change.after.placeholder;
+      }
+      restoreProject(s, flat);
+      assert(s.hasTexture, 'Legacy import history was ignored');
+      s.setMaterialMode('material');
+      s.selectMap('glow');
+      assert(!s.hasTexture, 'Legacy empty mask counted as a loaded texture');
+    } finally { restoreProject(s, original); }
+  });
+  await check('Material mode is reversible and hidden masks are safe during undo, redo and project round trips', async () => {
+    assert(s.materialMode === 'color', 'Empty file lost Color only');
+    s.setMaterialMode('material');
+    for (const kind of ['diffuse', 'spec', 'glow']) {
+      const before = copyPixels(s.maps[kind]);
+      s.maps[kind].data[0] = 42;
+      s.history.push({kind, before, after: copyPixels(s.maps[kind]), label: 'test'});
+    }
+    s.selectMap('glow');
+    s.setMaterialMode('color');
+    s.selectMap('spec');
+    assert(s.active === 'diffuse' && !s.bloom.enabled, 'Hidden map is still active');
+    s.undo();
+    assert(!s.editHistory.past.length && s.maps.glow.data[0] === 42 && s.maps.spec.data[0] === 42 && s.maps.diffuse.data[0] !== 42, 'Undo touched a hidden map');
+    s.redo();
+    const color = await decodeProject(await encodeProject(captureProject(s)));
+    s.newProject();
+    restoreProject(s, color);
+    assert(s.materialMode === 'color' && s.active === 'diffuse' && s.maps.diffuse.data[0] === 42, 'Color settings lost');
+    s.setMaterialMode('material');
+    assert(s.material.emissiveMap === s.current.textures.glow && s.maps.glow.data[0] === 42 && s.maps.spec.data[0] === 42 && s.editHistory.past.length === 3, 'Hidden maps lost');
+    delete color.editor.materialMode;
+    color.editor.active = 'spec';
+    restoreProject(s, color);
+    assert(s.materialMode === 'material' && s.active === 'spec', 'Legacy document lost material channels');
+    color.editor.materialMode = 'unknown';
+    let rejected = false;
+    try { restoreProject(s, color); } catch { rejected = true; }
+    assert(rejected && s.active === 'spec', 'Invalid mode modified the scene');
   });
   await check('New project clears document data, settings, camera and pending tools', () => {
     seedTestModel(s);
@@ -85,8 +151,8 @@ async function run() {
     s.addPaletteColor('#123456');
     s.maps.diffuse.data[0] = 37;
     const maps = s.maps;
-    await s.loadModel(new File(['v -1 0 0\nv 1 0 0\nv 0 2 0\nvt 0 0\nvt 1 0\nvt .5 1\nf 1/1 2/2 3/3\n'], 'triangle.obj'));
-    assert(s.triangles === 1 && s.maps === maps && s.maps.diffuse.data[0] === 37 && equal(s.palette, [...defaultDiffuseColors, '#123456']), 'Import discarded prepared work');
+    await s.importModels([new File(['v -1 0 0\nv 1 0 0\nv 0 2 0\nvt 0 0\nvt 1 0\nvt .5 1\nf 1/1 2/2 3/3\n'], 'triangle.obj')]);
+    assert(s.current.triangles === 1 && s.maps === maps && s.maps.diffuse.data[0] === 37 && equal(s.palette, [...defaultDiffuseColors, '#123456']), 'Import discarded prepared work');
   });
   seedTestModel(s);
   const meshState = () => s.meshes.map(m => ({
@@ -94,7 +160,7 @@ async function run() {
     attributes: Object.fromEntries(Object.entries(m.geometry.attributes).map(([k, a]) => [k, Array.from(a.array)])),
     indices: m.geometry.index ? Array.from(m.geometry.index.array) : null
   }));
-  s.maps = {
+  s.current.maps = {
     diffuse: blankMap('diffuse', 64, 32),
     spec: blankMap('spec', 32, 64),
     glow: blankMap('glow', 16, 16)
@@ -448,6 +514,7 @@ async function run() {
     assert(s.brush.tool === 'brush', 'Map switch left the eyedropper active');
   });
   restoreProject(s, original);
+  await sceneChecks(s, check);
   target.dispose();
   s.dispose();
   return results;

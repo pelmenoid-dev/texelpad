@@ -10,6 +10,7 @@ type Triangle = {
   cross1: THREE.Vector3;
   cross2: THREE.Vector3;
   originDotNormal: number;
+  originVersion: number;
   side: THREE.Side;
   bounds: THREE.Box3;
   center: THREE.Vector3;
@@ -29,7 +30,7 @@ export class StrokeVisibility {
   private root?: Node;
   private stack: Node[] = [];
   private hit = new THREE.Vector3();
-  private triangles: Triangle[] = [];
+  private originVersion = 0;
   private origin = new THREE.Vector3(NaN, NaN, NaN);
   private offset = new THREE.Vector3();
 
@@ -68,13 +69,12 @@ export class StrokeVisibility {
           triangles.push({
             mesh, offset: i,
             a, edge1, edge2, normal: new THREE.Vector3().crossVectors(edge1, edge2),
-            cross1: new THREE.Vector3(), cross2: new THREE.Vector3(), originDotNormal: 0,
+            cross1: new THREE.Vector3(), cross2: new THREE.Vector3(), originDotNormal: 0, originVersion: -1,
             side: range.material.side, bounds, center: bounds.getCenter(new THREE.Vector3()),
           });
         }
       }
     }
-    this.triangles = triangles;
     if (triangles.length) this.root = this.build(triangles);
   }
 
@@ -91,7 +91,7 @@ export class StrokeVisibility {
 
   // Stackless BVH for the GPU. Camera-relative coordinates keep ray arithmetic
   // well conditioned even when imported meshes use large world coordinates.
-  gpuData(eye: THREE.Vector3) {
+  gpuData(eye: THREE.Vector3, parallel = false) {
     const nodes: number[] = [], triangles: number[] = [];
     const indices = new Map<THREE.Mesh, Map<number, number>>();
     const visit = (node: Node) => {
@@ -108,6 +108,11 @@ export class StrokeVisibility {
             indices.set(t.mesh, meshIndices);
           }
           meshIndices.set(t.offset, triangles.length / 12);
+          if (parallel) {
+            // The shader reconstructs the ray origin for each projected texel.
+            triangles.push(...t.a.clone().sub(eye).toArray(), 0, ...t.edge1.toArray(), t.side === THREE.DoubleSide ? 1 : 0, ...t.edge2.toArray(), 0);
+            continue;
+          }
           const delta = eye.clone().sub(t.a);
           const c1 = new THREE.Vector3().crossVectors(delta, t.edge2);
           const c2 = new THREE.Vector3().crossVectors(t.edge1, delta);
@@ -134,14 +139,7 @@ export class StrokeVisibility {
     if (!this.root) return Infinity;
     if (!this.origin.equals(ray.origin)) {
       this.origin.copy(ray.origin);
-      // All paint rays share the camera origin. Cache the origin-dependent
-      // terms as well as edges/normals, keeping the same arithmetic as Three.
-      for (const triangle of this.triangles) {
-        this.offset.subVectors(ray.origin, triangle.a);
-        triangle.cross1.crossVectors(this.offset, triangle.edge2);
-        triangle.cross2.crossVectors(triangle.edge1, this.offset);
-        triangle.originDotNormal = this.offset.dot(triangle.normal);
-      }
+      this.originVersion++;
     }
     let closest = Infinity;
     this.stack.length = 0;
@@ -168,6 +166,15 @@ export class StrokeVisibility {
   }
 
   private intersectTriangle(ray: THREE.Ray, triangle: Triangle): number {
+    // Perspective rays share an origin. Parallel rays do not, so only update
+    // triangles actually visited by this ray, never the entire mesh per texel.
+    if (triangle.originVersion !== this.originVersion) {
+      triangle.originVersion = this.originVersion;
+      this.offset.subVectors(ray.origin, triangle.a);
+      triangle.cross1.crossVectors(this.offset, triangle.edge2);
+      triangle.cross2.crossVectors(triangle.edge1, this.offset);
+      triangle.originDotNormal = this.offset.dot(triangle.normal);
+    }
     let determinant = ray.direction.dot(triangle.normal);
     const sign = determinant > 0 ? 1 : -1;
     if (determinant === 0 || (sign > 0 && triangle.side !== THREE.DoubleSide)) return Infinity;

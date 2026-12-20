@@ -151,7 +151,7 @@ export function ProjectPalette({
       const target = e.target as HTMLElement;
       if (panel.current?.contains(target) || popup.anchor.contains(target)) return;
       // Closing a color editor must not paint a stroke with the same click.
-      if (target.closest('.viewport')) {
+      if (target.closest('.viewport, .texture-paint-canvas')) {
         e.preventDefault();
         e.stopPropagation();
       }

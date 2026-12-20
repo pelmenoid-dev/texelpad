@@ -33,13 +33,13 @@ class Surface {
   triangles: THREE.DataTexture;
   nodeCount: number;
   viewProjection: THREE.Matrix4;
-  constructor(pixels: Pixels, meshes: THREE.Mesh[], camera: THREE.PerspectiveCamera, width: number, height: number, maxSize: number) {
-    this.key = projectionKey(pixels, meshes, camera, width, height);
+  constructor(pixels: Pixels, meshes: THREE.Mesh[], camera: THREE.Camera, width: number, height: number, maxSize: number, visible: THREE.Mesh[]) {
+    this.key = projectionKey(pixels, meshes, camera, width, height, visible);
     const eye = camera.getWorldPosition(new THREE.Vector3());
     const view = camera.matrixWorldInverse.clone();
     view.setPosition(0, 0, 0);
     this.viewProjection = camera.projectionMatrix.clone().multiply(view);
-    const bvh = new StrokeVisibility(meshes).gpuData(eye);
+    const bvh = new StrokeVisibility(visible).gpuData(eye, camera instanceof THREE.OrthographicCamera);
     const positions: number[] = [], ids: number[] = [], indices: number[] = [], faces: number[] = [];
     for (const mesh of meshes) {
       const geo = mesh.geometry, uv = geo.getAttribute('uv'), index = geo.index;
@@ -109,18 +109,22 @@ export class GpuPainter {
   private mesh: THREE.Mesh<THREE.BufferGeometry, THREE.Material>;
   private coverage = material(coverageVertex, coverageFragment, {
     faces: { value: null }, nodes: { value: null }, triangles: { value: null }, nodeCount: { value: 0 },
+    parallelDirection: { value: new THREE.Vector3() },
     viewProjection: { value: new THREE.Matrix4() }, viewport: { value: new THREE.Vector2() }, mapSize: { value: new THREE.Vector2() },
-    dabs: { value: Array.from({ length: MAX_DABS }, () => new THREE.Vector2()) }, dabCount: { value: 0 }, radius: { value: 1 }, opacity: { value: 1 }, hardness: { value: 1 }, tool: { value: 0 },
+    dabs: { value: Array.from({ length: MAX_DABS }, () => new THREE.Vector2()) }, dabCount: { value: 0 }, radius: { value: 1 }, opacity: { value: 1 }, hardness: { value: 1 }, isBrush: { value: true },
   });
   private composite = material(fullscreenVertex, compositeFragment, {
     base: { value: null }, previous: { value: null }, previousCoverage: { value: null }, coverage: { value: null },
     color: { value: new THREE.Vector3() }, eraseAlpha: { value: false }, initialize: { value: false },
   });
   private textureCoverage = material(fullscreenVertex, textureCoverageFragment, {
-    ...Object.fromEntries(['mapSize', 'dabs', 'dabCount', 'radius', 'opacity', 'hardness', 'tool'].map(key => [key, this.coverage.uniforms[key]])),
+    ...Object.fromEntries(['mapSize', 'dabs', 'dabCount', 'radius', 'opacity', 'hardness', 'isBrush'].map(key => [key, this.coverage.uniforms[key]])),
     rect: { value: new THREE.Vector4() },
   });
-  private display = material(fullscreenVertex, displayFragment, { painted: { value: null }, sampling: { value: null }, quantization: { value: null }, srgb: { value: false } });
+  private display = material(fullscreenVertex, displayFragment, {
+    painted: { value: null }, sampling: { value: null }, quantization: { value: null },
+    saturation: { value: 0 }, srgb: { value: false }
+  });
   constructor(readonly renderer: THREE.WebGLRenderer) {
     this.mesh = new THREE.Mesh(this.quad, this.composite);
     this.mesh.frustumCulled = false;
@@ -172,16 +176,16 @@ export class GpuPainter {
       catch { this.disable(); }
     }
   }
-  begin(pixels: Pixels, meshes: THREE.Mesh[], camera: THREE.PerspectiveCamera, width: number, height: number, sampling: Uint32Array, outputWidth: number, outputHeight: number, grayscale: boolean, processing?: Processing) {
+  begin(pixels: Pixels, meshes: THREE.Mesh[], camera: THREE.Camera, width: number, height: number, sampling: Uint32Array, outputWidth: number, outputHeight: number, grayscale: boolean, processing?: Processing, visible = meshes) {
     if (!this.supported)
       return;
     const limit = this.renderer.capabilities.maxTextureSize;
     if (Math.max(pixels.width, pixels.height, outputWidth, outputHeight) > limit)
       return;
-    const key = projectionKey(pixels, meshes, camera, width, height);
+    const key = projectionKey(pixels, meshes, camera, width, height, visible);
     if (!this.surface?.matches(key)) {
       this.clearSurface();
-      this.surface = new Surface(pixels, meshes, camera, width, height, this.renderer.capabilities.maxTextureSize);
+      this.surface = new Surface(pixels, meshes, camera, width, height, this.renderer.capabilities.maxTextureSize, visible);
     }
     const u = this.coverage.uniforms;
     u.faces.value = this.surface.faces;
@@ -189,6 +193,8 @@ export class GpuPainter {
     u.triangles.value = this.surface.triangles;
     u.nodeCount.value = this.surface.nodeCount;
     u.viewProjection.value = this.surface.viewProjection;
+    if (camera instanceof THREE.OrthographicCamera) camera.getWorldDirection(u.parallelDirection.value);
+    else u.parallelDirection.value.set(0, 0, 0);
     u.viewport.value.set(width, height);
     u.mapSize.value.set(pixels.width, pixels.height);
     return new GpuStroke(this, pixels, sampling, outputWidth, outputHeight, grayscale, processing);
@@ -242,7 +248,7 @@ export class GpuPainter {
     u.radius.value = brush.size / 2;
     u.opacity.value = brush.opacity;
     u.hardness.value = brush.hardness;
-    u.tool.value = brush.tool === 'pencil' ? 0 : brush.tool === 'brush' ? 1 : 2;
+    u.isBrush.value = brush.tool === 'brush';
     if (stroke.textureRect) {
       const rect = stroke.textureRect;
       u.mapSize.value.set(stroke.pixels.width, stroke.pixels.height);
@@ -265,6 +271,7 @@ export class GpuPainter {
     u.painted.value = stroke.current.texture;
     u.sampling.value = stroke.sampling;
     u.quantization.value = stroke.quantization;
+    u.saturation.value = stroke.saturation;
     u.srgb.value = !stroke.grayscale;
     this.draw(this.display, stroke.output);
   }
@@ -304,6 +311,7 @@ export class GpuStroke {
   readonly output: THREE.WebGLRenderTarget;
   readonly sampling: THREE.DataTexture;
   readonly quantization: THREE.DataTexture;
+  readonly saturation: number;
   current: THREE.WebGLRenderTarget;
   next: THREE.WebGLRenderTarget;
   changed = false;
@@ -329,7 +337,9 @@ export class GpuStroke {
     this.sampling = new THREE.DataTexture(sampling, width, height, THREE.RedIntegerFormat, THREE.UnsignedIntType);
     this.sampling.internalFormat = 'R32UI';
     this.sampling.needsUpdate = true;
-    this.quantization = new THREE.DataTexture(quantizationTable(processing), 256, 64, THREE.RedFormat);
+    const colors = grayscale ? undefined : processing?.colors;
+    this.saturation = colors?.saturation ?? 0;
+    this.quantization = new THREE.DataTexture(quantizationTable(processing, colors), 256, 64, THREE.RedFormat);
     this.quantization.needsUpdate = true;
   }
   *dabSteps(x: number, y: number, brush: Brush): Generator<boolean, void> {

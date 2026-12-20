@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import type { Studio } from './studio';
-import { MAPS } from './maps.ts';
-import type { Change, MapKind, Pixels, Processing } from './maps.ts';
+import { PaintObject, projectByteLimit } from './paint-object';
+import { isDefaultFill, MAPS } from './maps.ts';
+import type { Change, MapKind, MaterialMode, Pixels, Processing } from './maps.ts';
 import type { Brush } from './projection.ts';
 import { createGrayPalettes, extractDiffusePalette, isPaletteColor } from './palettes';
 import type { GrayPalettes } from './palettes';
@@ -24,6 +25,7 @@ export const defaultProjectUI: ProjectUI = {
   helpOpen: false
 };
 type StoredPixels = {
+  placeholder?: boolean;
   width: number;
   height: number;
   data: string;
@@ -34,10 +36,9 @@ type StoredChange = {
   before: StoredPixels;
   after: StoredPixels;
 };
-export type ProjectData = {
-  format: 'pixel-workshop-project';
-  version: 1;
-  savedAt: string;
+type StoredObject = {
+  // Absent in v1 and in v2 scenes saved with a shared grid.
+  processing?: Processing;
   modelName: string;
   model: (ReturnType<THREE.Object3D['toJSON']> & {
     geometries?: unknown[];
@@ -49,12 +50,17 @@ export type ProjectData = {
     past: StoredChange[];
     future: StoredChange[];
   };
+};
+type ProjectSettings = {
+  format: 'pixel-workshop-project';
+  savedAt: string;
   palette?: string[];
   grayPalettes?: GrayPalettes;
   editor: {
     processing: Processing;
     active: MapKind;
-    brush: Brush;
+    materialMode?: MaterialMode;
+    brush: Omit<Brush, 'tool'> & { tool: Brush['tool'] | 'pencil' };
     lightAngle: number;
     glowStrength: number;
     specStrength: number;
@@ -65,6 +71,7 @@ export type ProjectData = {
     renderMode?: 'lit' | 'unlit';
   };
   camera: {
+    orthographic?: boolean;
     position: number[];
     quaternion: number[];
     up: number[];
@@ -80,27 +87,31 @@ export type ProjectData = {
   ui: ProjectUI;
   dirty: boolean;
 };
+// Single-object files keep the original schema, including projects without geometry.
+export type ProjectData = ProjectSettings & (
+  | ({ version: 1 } & StoredObject)
+  | { version: 2; objects: StoredObject[]; selected: number }
+);
 function encodePixels(p: Pixels): StoredPixels {
   let binary = '';
   for (let i = 0; i < p.data.length; i += 32768) binary += String.fromCharCode(...p.data.subarray(i, i + 32768));
   return {
     width: p.width,
     height: p.height,
+    placeholder: !!p.placeholder,
     data: btoa(binary)
   };
 }
-function decodePixels(p: StoredPixels): Pixels {
+function decodePixels(p: StoredPixels, kind: MapKind, edited = false): Pixels {
   const binary = atob(p.data),
     data = new Uint8ClampedArray(binary.length);
   for (let i = 0; i < binary.length; i++) data[i] = binary.charCodeAt(i);
-  return {
-    width: p.width,
-    height: p.height,
-    data
-  };
+  const map = { width: p.width, height: p.height, data };
+  const placeholder = p.placeholder ?? (!edited && isDefaultFill(map, kind));
+  return placeholder ? { ...map, placeholder } : map;
 }
-export function captureProject(s: Studio, ui: ProjectUI = defaultProjectUI): ProjectData {
-  s.endStroke();
+function captureObject(s: PaintObject): StoredObject {
+  s.model.updateMatrixWorld(true);
   // Serialize normalized geometry and transforms, without GPU textures or lighting.
   // Map bytes are stored separately so even RGB under transparent alpha is exact.
   const clone = s.model.clone(true),
@@ -123,26 +134,44 @@ export function captureProject(s: Studio, ui: ProjectUI = defaultProjectUI): Pro
     after: encodePixels(c.after)
   });
   return {
-    format: 'pixel-workshop-project',
-    version: 1,
-    savedAt: new Date().toISOString(),
     modelName: s.modelName,
     model,
-    palette: [...(s.palette ?? [])],
-    grayPalettes: {
-      spec: [...(s.grayPalettes?.spec ?? createGrayPalettes().spec)],
-      glow: [...(s.grayPalettes?.glow ?? createGrayPalettes().glow)]
-    },
     maps: Object.fromEntries(MAPS.map(k => [k, encodePixels(s.maps[k])])) as Record<MapKind, StoredPixels>,
     history: {
       past: s.history.past.map(change),
       future: s.history.future.map(change)
+    },
+  };
+}
+
+export function captureProject(s: Studio, ui: ProjectUI = defaultProjectUI): ProjectData {
+  s.finishEntry();
+  s.endStroke();
+  const content = s.objects.length > 1
+    ? {
+      version: 2 as const,
+      objects: s.objects.map(item => ({
+        ...captureObject(item),
+        processing: { ...item.processing }
+      })),
+      selected: s.objects.indexOf(s.current)
+    }
+    : { version: 1 as const, ...captureObject(s.current) };
+  return {
+    format: 'pixel-workshop-project',
+    savedAt: new Date().toISOString(),
+    ...content,
+    palette: [...(s.palette ?? [])],
+    grayPalettes: {
+      spec: [...(s.grayPalettes?.spec ?? createGrayPalettes().spec)],
+      glow: [...(s.grayPalettes?.glow ?? createGrayPalettes().glow)]
     },
     editor: {
       processing: {
         ...s.processing
       },
       active: s.active,
+      materialMode: s.materialMode,
       brush: {
         ...s.brush
       },
@@ -156,13 +185,14 @@ export function captureProject(s: Studio, ui: ProjectUI = defaultProjectUI): Pro
       renderMode: s.renderMode ?? 'lit'
     },
     camera: {
+      ...(s.navigation.orthographic && { orthographic: true }),
       position: s.camera.position.toArray(),
       quaternion: s.camera.quaternion.toArray(),
       up: s.camera.up.toArray(),
       fov: s.camera.fov,
       near: s.camera.near,
       far: s.camera.far,
-      zoom: s.camera.zoom,
+      zoom: s.projectZoom,
       target: s.controls.target.toArray(),
       position0: s.controls.position0.toArray(),
       target0: s.controls.target0.toArray(),
@@ -180,12 +210,25 @@ function requireValid(ok: unknown, message: string): asserts ok {
 function finite(value: unknown, min: number, max: number) {
   return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
 }
+function validateProcessing(settings: Processing) {
+  requireValid(settings && typeof settings.enabled === 'boolean' && finite(settings.texels, 1, 64)
+    && finite(settings.dither, 0, 1) && Number.isInteger(settings.levels)
+    && finite(settings.levels, 2, 256), 'pixelation settings.');
+  const colors = settings.colors;
+  if (colors !== undefined) {
+    requireValid(colors && [colors.brightness, colors.contrast, colors.saturation]
+      .every(n => Number.isInteger(n) && finite(n, -100, 100)), 'color adjustments.');
+  }
+}
 export function validateProject(value: unknown): asserts value is ProjectData {
   requireValid(value && typeof value === 'object', 'the file has no project data.');
   const p = value as ProjectData;
   requireValid(p.format === 'pixel-workshop-project', 'choose a .pxwork project, not a texture ZIP.');
-  requireValid(p.version === 1, 'this project version is not supported.');
-  requireValid(typeof p.modelName === 'string' && p.modelName.length <= 1024, 'model name.');
+  requireValid(p.version === 1 || p.version === 2, 'this project version is not supported.');
+  if (p.version === 2) {
+    requireValid(Array.isArray(p.objects) && p.objects.length >= 2, 'missing scene objects.');
+    requireValid(Number.isInteger(p.selected) && finite(p.selected, 0, p.objects.length - 1), 'selected object.');
+  }
   if (p.palette !== undefined) requireValid(Array.isArray(p.palette) && p.palette.length <= 256 && p.palette.every(c => typeof c === 'string' && /^#[a-f0-9]{6}$/i.test(c)) && new Set(p.palette.map(c => c.toLowerCase())).size === p.palette.length, 'project palette.');
   if (p.grayPalettes !== undefined) {
     requireValid(p.grayPalettes && typeof p.grayPalettes === 'object' && !Array.isArray(p.grayPalettes), 'grayscale palettes.');
@@ -194,29 +237,38 @@ export function validateProject(value: unknown): asserts value is ProjectData {
       requireValid(Array.isArray(colors) && colors.length <= 256 && colors.every(c => isPaletteColor(c, true)) && new Set(colors.map(c => c.toLowerCase())).size === colors.length, `${kind} palette.`);
     }
   }
-  requireValid(p.model === null || p.model?.object && Array.isArray(p.model.geometries), 'model geometry is missing.');
-  requireValid(!p.model?.images?.length && !p.model?.textures?.length, 'external textures are not supported in project geometry.');
   let total = 0;
   const pixels = (m: StoredPixels) => {
     requireValid(m && Number.isInteger(m.width) && Number.isInteger(m.height) && finite(m.width, 1, 4096) && finite(m.height, 1, 4096), 'texture dimensions.');
+    requireValid(m.placeholder === undefined || typeof m.placeholder === 'boolean', 'texture state.');
     const bytes = m.width * m.height * 4;
     total += bytes;
-    requireValid(total <= 512 * 1024 * 1024, 'textures and history exceed 512 MB.');
+    requireValid(total <= projectByteLimit, 'textures and history exceed 512 MB.');
     requireValid(typeof m.data === 'string' && m.data.length === 4 * Math.ceil(bytes / 3) && /^[A-Za-z0-9+/]*={0,2}$/.test(m.data), 'texture pixels are incomplete.');
     requireValid(atob(m.data).length === bytes, 'texture byte count.');
   };
-  for (const k of MAPS) pixels(p.maps?.[k]);
-  for (const side of ['past', 'future'] as const) {
-    requireValid(Array.isArray(p.history?.[side]) && p.history[side].length <= 60, 'undo history.');
-    for (const c of p.history[side]) {
-      requireValid(MAPS.includes(c.kind) && typeof c.label === 'string', 'undo entry.');
-      pixels(c.before);
-      pixels(c.after);
+  for (const item of p.version === 1 ? [p] : p.objects) {
+    requireValid(item && typeof item.modelName === 'string' && item.modelName.length <= 1024, 'model name.');
+    if (p.version === 2) {
+      requireValid(item.model, 'missing object geometry.');
+      if (item.processing !== undefined) validateProcessing(item.processing);
+    }
+    requireValid(item.model === null || item.model?.object && Array.isArray(item.model.geometries), 'model geometry is missing.');
+    requireValid(!item.model?.images?.length && !item.model?.textures?.length, 'external textures are not supported in project geometry.');
+    for (const k of MAPS) pixels(item.maps?.[k]);
+    for (const side of ['past', 'future'] as const) {
+      requireValid(Array.isArray(item.history?.[side]) && item.history[side].length <= 60, 'undo history.');
+      for (const c of item.history[side]) {
+        requireValid(MAPS.includes(c.kind) && typeof c.label === 'string', 'undo entry.');
+        pixels(c.before);
+        pixels(c.after);
+      }
     }
   }
   const e = p.editor;
   requireValid(e && MAPS.includes(e.active) && ['material', 'map'].includes(e.view), 'active map or view.');
-  requireValid(e.processing && typeof e.processing.enabled === 'boolean' && finite(e.processing.texels, 1, 64) && finite(e.processing.dither, 0, 1) && Number.isInteger(e.processing.levels) && finite(e.processing.levels, 2, 256), 'pixelation settings.');
+  requireValid(e.materialMode === undefined || e.materialMode === 'color' || e.materialMode === 'material', 'material mode.');
+  validateProcessing(e.processing);
   requireValid(finite(e.lightAngle, 0, 360) && finite(e.specStrength, 0, 2) && finite(e.glowStrength, 0, 8), 'lighting settings.');
   requireValid(e.renderMode === undefined || e.renderMode === 'lit' || e.renderMode === 'unlit', 'render mode.');
   requireValid(e.gridVisible === undefined || typeof e.gridVisible === 'boolean', 'studio grid visibility.');
@@ -227,6 +279,7 @@ export function validateProject(value: unknown): asserts value is ProjectData {
   const c = p.camera;
   requireValid(c, 'camera is missing.');
   for (const [key, n] of [['position', 3], ['quaternion', 4], ['up', 3], ['target', 3], ['position0', 3], ['target0', 3]] as const) requireValid(Array.isArray(c[key]) && c[key].length === n && c[key].every(v => finite(v, -1e6, 1e6)), 'camera coordinates.');
+  requireValid(c.orthographic === undefined || typeof c.orthographic === 'boolean', 'camera projection.');
   requireValid(finite(c.fov, 1, 179) && finite(c.near, .000001, 1e5) && finite(c.far, c.near + 1e-6, 1e7) && finite(c.zoom, .000001, 1e5) && finite(c.zoom0, .000001, 1e5), 'camera lens.');
   requireValid(p.ui && ['processed', 'exportProcessed', 'exportOpen', 'helpOpen'].every(k => typeof p.ui[k as keyof ProjectUI] === 'boolean') && ['tools', 'maps'].includes(p.ui.mobilePanel), 'editor panels.');
   requireValid(p.ui.editorTab === undefined || p.ui.editorTab === 'paint' || p.ui.editorTab === 'render', 'editor tab.');
@@ -235,7 +288,9 @@ export function validateProject(value: unknown): asserts value is ProjectData {
 }
 export async function encodeProject(project: ProjectData): Promise<Blob> {
   validateProject(project);
-  const blob = await new Response(new Blob([JSON.stringify(project)]).stream().pipeThrough(new CompressionStream('gzip'))).blob();
+  const json = new Blob([JSON.stringify(project)]);
+  if (json.size > 768 * 1024 * 1024) throw Error('Unpacked project exceeds 768 MB. Your work is still open.');
+  const blob = await new Response(json.stream().pipeThrough(new CompressionStream('gzip'))).blob();
   if (blob.size > 256 * 1024 * 1024) throw Error('The project exceeds the 256 MB file limit. The current work is still open and unsaved.');
   return blob;
 }
@@ -263,38 +318,84 @@ export async function decodeProject(file: Blob): Promise<ProjectData> {
   validateProject(value);
   return value;
 }
-export function restoreProject(s: Studio, p: ProjectData): ProjectUI {
-  validateProject(p);
-  // Prepare everything before replacing the active document. Invalid files leave it intact.
-  const maps = Object.fromEntries(MAPS.map(k => [k, decodePixels(p.maps[k])])) as Record<MapKind, Pixels>;
-  const palette = p.palette === undefined ? extractDiffusePalette(maps.diffuse) : p.palette.map(c => c.toLowerCase());
+function unpackObjects(p: ProjectData): PaintObject[] {
+  // Stage every map, history and mesh first. A bad last object must not erase
+  // the open scene, or leave a partial import behind.
   const change = (c: StoredChange): Change => ({
     ...c,
-    before: decodePixels(c.before),
-    after: decodePixels(c.after)
+    before: decodePixels(c.before, c.kind),
+    after: decodePixels(c.after, c.kind, true)
   });
-  const past = p.history.past.map(change),
-    future = p.history.future.map(change);
-  const model = p.model === null ? null : new THREE.ObjectLoader().parse(p.model);
+  const items: PaintObject[] = [];
   try {
-    if (model) s.setModel(model, false);else s.clearModel();
+    for (const entry of p.version === 1 ? [p] : p.objects) {
+      const maps = Object.fromEntries(MAPS.map(k => [
+        k, decodePixels(entry.maps[k], k, entry.history.past.some(change => change.kind === k))
+      ])) as Record<MapKind, Pixels>;
+      const item = new PaintObject(entry.modelName, maps);
+      const settings = p.version === 2 ? entry.processing : undefined;
+      Object.assign(item.processing, settings ?? p.editor.processing);
+      items.push(item);
+      item.history.past = entry.history.past.map(change);
+      item.history.future = entry.history.future.map(change);
+      if (entry.model) {
+        const model = new THREE.ObjectLoader().parse(entry.model);
+        try {
+          requireValid(typeof model.visible === 'boolean', 'object visibility.');
+          item.setGeometry(model);
+        } catch (error) {
+          disposeModelResources(model, item.material);
+          throw error;
+        }
+      }
+    }
+    return items;
   } catch (error) {
-    if (model) disposeModelResources(model, s.material);
+    for (const item of items) item.dispose();
     throw error;
   }
-  s.modelName = p.modelName;
-  s.maps = maps;
-  s.history.past = past;
-  s.history.future = future;
+}
+
+// Adding objects reads the same bytes as Open, but doesn't apply the source
+// project's palette, camera, brush or lighting to the destination.
+export async function importProjectObjects(file: File): Promise<PaintObject[]> {
+  const project = await decodeProject(file);
+  if (project.version === 1 && !project.model)
+    throw Error(`“${file.name}” has no 3D object. Use Open project to edit its textures.`);
+  const items = unpackObjects(project);
+  for (const item of items) {
+    // The same file can be added more than once, including to its own scene.
+    item.model.traverse(node => { node.uuid = THREE.MathUtils.generateUUID(); });
+  }
+  return items;
+}
+
+export function restoreProject(s: Studio, p: ProjectData): ProjectUI {
+  validateProject(p);
+  const items = unpackObjects(p);
+  try {
+    const selected = p.version === 1 ? 0 : p.selected;
+    s.installObjects(items, selected);
+  } catch (error) {
+    for (const item of items) item.dispose();
+    throw error;
+  }
+  s.setTextureEditing(false);
+  const palette = p.palette === undefined ? extractDiffusePalette(s.maps.diffuse) : p.palette.map(c => c.toLowerCase());
   s.palette = palette;
   const grayPalettes = p.grayPalettes ?? createGrayPalettes();
   s.grayPalettes = {
     spec: grayPalettes.spec.map(c => c.toLowerCase()),
     glow: grayPalettes.glow.map(c => c.toLowerCase())
   };
-  Object.assign(s.processing, p.editor.processing);
-  Object.assign(s.brush, p.editor.brush);
-  s.active = p.editor.active;
+  // Older projects may have saved the retired pencil. Keep their source
+  // pixels, brush parameters and history, and resume painting with Brush.
+  const brush = p.editor.brush;
+  const tool = brush.tool === 'pencil' ? 'brush' : brush.tool;
+  Object.assign(s.brush, brush, { tool });
+  // Files saved before this choice was introduced always used all three maps.
+  s.materialMode = p.editor.materialMode ?? 'material';
+  s.active = s.materialMode === 'color' ? 'diffuse' : p.editor.active;
   s.view = p.editor.view;
   s.lightAngle = p.editor.lightAngle;
   s.glowStrength = p.editor.glowStrength;
@@ -303,7 +404,7 @@ export function restoreProject(s: Studio, p: ProjectData): ProjectUI {
   s.grid.visible = true;
   s.setWireframeVisible(p.editor.wireframeVisible ?? false);
   s.uvVisible = p.editor.uvVisible ?? false;
-  s.setTool(p.editor.brush.tool);
+  s.setTool(tool);
   const c = p.camera;
   s.camera.position.fromArray(c.position);
   s.camera.quaternion.fromArray(c.quaternion);
@@ -314,6 +415,8 @@ export function restoreProject(s: Studio, p: ProjectData): ProjectUI {
   s.camera.zoom = c.zoom;
   s.camera.updateProjectionMatrix();
   s.controls.target.fromArray(c.target);
+  // OrbitControls must not clamp a large scene to the previous document's zoom range.
+  s.controls.maxDistance = Math.max(1000, s.controls.getDistance() * 2);
   // Clear orbit damping from the preceding document before restoring its exact view.
   const damping = s.controls.enableDamping;
   s.controls.enableDamping = false;
@@ -323,10 +426,11 @@ export function restoreProject(s: Studio, p: ProjectData): ProjectUI {
   s.camera.position.fromArray(c.position);
   s.camera.quaternion.fromArray(c.quaternion);
   s.camera.updateMatrixWorld(true);
+  s.navigation.setProjection(c.orthographic ?? false);
   s.controls.position0.fromArray(c.position0);
   s.controls.target0.fromArray(c.target0);
   s.controls.zoom0 = c.zoom0;
-  s.refresh();
+  s.updateMaterial();
   s.dirty = false;
   s.changed();
   return {
@@ -351,7 +455,7 @@ export async function saveProject(s: Studio, ui: ProjectUI): Promise<boolean> {
   if (picker) {
     try {
       handle = await picker.call(window, {
-        suggestedName: projectFilename(s.modelName),
+        suggestedName: projectFilename(s.objects.length > 1 ? 'Scene' : s.modelName),
         types: [{
           description: 'Texelpad project',
           accept: {
@@ -379,7 +483,7 @@ export async function saveProject(s: Studio, ui: ProjectUI): Promise<boolean> {
     const url = URL.createObjectURL(blob),
       link = document.createElement('a');
     link.href = url;
-    link.download = projectFilename(s.modelName);
+    link.download = projectFilename(s.objects.length > 1 ? 'Scene' : s.modelName);
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   }

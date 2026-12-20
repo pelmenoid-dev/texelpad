@@ -1,3 +1,4 @@
+import { setTestModel } from './fixtures/demo';
 import * as THREE from 'three';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { Studio } from '../src/studio';
@@ -11,6 +12,7 @@ const results: BrowserResult[] = [];
 const output = document.querySelector('#results')!;
 let changes = 0;
 const studio = new Studio(document.querySelector<HTMLDivElement>('#studio')!, () => { changes++; }, () => {}, () => {});
+studio.setMaterialMode('material');
 const canvas = studio.renderer.domElement;
 const captures = new Set<number>();
 // Synthetic pointer events cannot create native capture. Model only that browser API;
@@ -55,11 +57,11 @@ function pointer(type: string, id: number, primary = true, x = 400, y = 300) {
   }));
 }
 async function run() {
-  studio.setModel(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial()));
+  setTestModel(studio, new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial()));
   studio.camera.position.set(0, 1.5, 5);
   studio.controls.target.set(0, 1.5, 0);
   studio.controls.update();
-  studio.maps = {
+  studio.current.maps = {
     diffuse: blankMap('diffuse', 64, 64),
     spec: blankMap('spec', 64, 64),
     glow: blankMap('glow', 64, 64)
@@ -95,7 +97,7 @@ async function run() {
     pointer('pointerdown', 4);
     studio.setTool('eraser');
     expect(studio.controls.enabled && captures.size === 0 && Number(studio.history.past.length) === 2, 'Tool change left a captured pointer');
-    studio.setTool('pencil');
+    studio.setTool('brush');
   });
   await check('A non-primary touch cannot start painting', () => {
     const count = studio.history.past.length;
@@ -106,9 +108,9 @@ async function run() {
   await check('Eyedropper clamps accepted UV tolerance at every map edge', () => {
     const intersect = THREE.Raycaster.prototype.intersectObjects;
     let uv = new THREE.Vector2(-0.0005, 1.0005);
-    THREE.Raycaster.prototype.intersectObjects = () => [{
-      uv
-    }] as THREE.Intersection[];
+    THREE.Raycaster.prototype.intersectObjects = (() => [{
+      uv, object: studio.meshes[0], distance: 1, point: new THREE.Vector3()
+    }]) as typeof intersect;
     try {
       studio.maps.diffuse.data.set([1, 2, 3, 255], 0);
       studio.maps.diffuse.data.set([4, 5, 6, 255], studio.maps.diffuse.data.length - 4);
@@ -137,7 +139,7 @@ async function run() {
       if (defect === 'uv') geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(12), 3));
       let rejected = false;
       try {
-        studio.setModel(new THREE.Mesh(geometry, material));
+        setTestModel(studio, new THREE.Mesh(geometry, material));
       } catch {
         rejected = true;
       } finally {
@@ -150,16 +152,16 @@ async function run() {
   await check('Map selection reuses processed pixels and GPU textures', () => {
     const before = MAPS.map(kind => ({
       pixels: studio.processed[kind],
-      texture: studio.textures[kind],
-      version: studio.textures[kind].version
+      texture: studio.current.textures[kind],
+      version: studio.current.textures[kind].version
     }));
     for (const kind of MAPS) studio.selectMap(kind);
     MAPS.forEach((kind, i) => {
-      expect(studio.processed[kind] === before[i].pixels && studio.textures[kind] === before[i].texture && studio.textures[kind].version === before[i].version, 'Selecting a map reprocessed textures');
+      expect(studio.processed[kind] === before[i].pixels && studio.current.textures[kind] === before[i].texture && studio.current.textures[kind].version === before[i].version, 'Selecting a map reprocessed textures');
     });
     studio.view = 'map';
     studio.selectMap('spec');
-    expect(studio.material.map === studio.textures.spec, 'Legacy map view did not follow selection');
+    expect(studio.material.map === studio.current.textures.spec, 'Legacy map view did not follow selection');
     studio.view = 'material';
     studio.selectMap('diffuse');
     studio.refresh();
@@ -174,7 +176,7 @@ async function run() {
       studio.dirty = false;
       const before = copyPixels(studio.maps.diffuse), expected = copyPixels(before);
       const reference = new ReferenceStroke(expected, studio.meshes, studio.camera, 800, 600);
-      const texture = studio.textures.diffuse, version = texture.version;
+      const texture = studio.current.textures.diffuse, version = texture.version;
       const processed = studio.processed.diffuse, changeCount = changes;
       const refresh = studio.refresh;
       let previews = 0;
@@ -274,12 +276,12 @@ async function run() {
     studio.controls.update();
   });
   await check('Resize commits pending paint before changing the projection', () => {
-    const count = studio.history.past.length, version = studio.textures.diffuse.version;
+    const count = studio.history.past.length, version = studio.current.textures.diffuse.version;
     studio.brush.color = '#7ee8aa';
     pointer('pointerdown', 21);
     studio.host.style.width = '801px';
     studio.resize();
-    expect(studio.textures.diffuse.version > version, 'Resize discarded pending texture pixels');
+    expect(studio.current.textures.diffuse.version > version, 'Resize discarded pending texture pixels');
     expect(studio.history.past.length === count + 1 && captures.size === 0 && studio.controls.enabled, 'Resize left an uncommitted stroke');
     studio.host.style.width = '800px';
     studio.resize();
@@ -341,6 +343,7 @@ async function run() {
       expect(!studio.hasPendingPaint && studio.history.past.length === historyCount + 1, 'Save missed queued paint');
       expect(written && !studio.dirty, 'Missing saved bytes or dirty state');
       const restored = await decodeProject(written);
+      expect(restored.version === 1, 'Single-object document did not use the v1 format');
       expect(restored.model !== null && restored.history.past.length === studio.history.past.length, 'Save lost document contents');
       const savedPixels = atob(restored.maps.diffuse.data);
       expect(studio.maps.diffuse.data.every((value, i) => value === savedPixels.charCodeAt(i)), 'Saved texture missed queued pixels');

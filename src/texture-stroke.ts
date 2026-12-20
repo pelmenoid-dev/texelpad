@@ -50,7 +50,7 @@ export class TextureStroke {
       for (let x = minX; x <= maxX; x++) {
         const dx = Math.abs(rect.left + (x + .5) / w * rect.width - cx) / r;
         const dy = Math.abs(rect.top + (y + .5) / h * rect.height - cy) / r;
-        const d = brush.tool === 'pencil' ? Math.max(dx, dy) : Math.hypot(dx, dy);
+        const d = Math.hypot(dx, dy);
         if (d > 1) continue;
         const alpha = brush.opacity * (brush.tool === 'brush' ? Math.min(1, (1 - d) / Math.max(.001, 1 - brush.hardness)) : 1);
         const p = y * w + x, offset = p * 4;

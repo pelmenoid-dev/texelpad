@@ -4,7 +4,7 @@ import { texelWeights } from './uv-padding.ts';
 import type { UvTriangle, UvPoint } from './uv-padding.ts';
 import { StrokeVisibility } from './stroke-visibility.ts';
 export type Brush = {
-  tool: 'brush' | 'pencil' | 'eraser' | 'pick' | 'hand';
+  tool: 'brush' | 'eraser' | 'pick' | 'hand';
   size: number;
   opacity: number;
   color: string;
@@ -35,13 +35,13 @@ const tilePixels = tileSize * tileSize;
 const maxSampleTiles = Math.floor(32 * 1024 * 1024 / (tilePixels * 25 + tileSize * 2));
 type ProjectionKey = (number | object | null)[];
 
-export function projectionKey(pixels: Pixels, meshes: THREE.Mesh[], camera: THREE.PerspectiveCamera, width: number, height: number): ProjectionKey | undefined {
+export function projectionKey(pixels: Pixels, meshes: THREE.Mesh[], camera: THREE.Camera, width: number, height: number, visible = meshes): ProjectionKey | undefined {
   camera.updateMatrixWorld();
   // Deformed vertices can change without a BufferAttribute version update.
   // Rebuild their projection for each stroke instead of retaining stale hits.
-  if (meshes.some(mesh => mesh instanceof THREE.SkinnedMesh || mesh.morphTargetInfluences?.length)) return;
-  const key: ProjectionKey = [pixels.width, pixels.height, width, height, ...camera.matrixWorld.elements, ...camera.projectionMatrix.elements];
-  for (const mesh of meshes) {
+  if (visible.some(mesh => mesh instanceof THREE.SkinnedMesh || mesh.morphTargetInfluences?.length)) return;
+  const key: ProjectionKey = [pixels.width, pixels.height, width, height, ...camera.matrixWorld.elements, ...camera.projectionMatrix.elements, meshes.length, ...meshes];
+  for (const mesh of visible) {
     mesh.updateWorldMatrix(true, false);
     const geometry = mesh.geometry;
     key.push(mesh, geometry, mesh.layers.mask, ...mesh.matrixWorld.elements, geometry.drawRange.start, geometry.drawRange.count);
@@ -57,7 +57,7 @@ export function projectionKey(pixels: Pixels, meshes: THREE.Mesh[], camera: THRE
 
 export type StrokeProjection = {
   readonly key: ProjectionKey | undefined;
-  readonly camera: THREE.PerspectiveCamera;
+  readonly camera: THREE.Camera;
   readonly faces: Face[];
   readonly visibility: StrokeVisibility;
   readonly sampleTiles: Map<number, SampleTile>;
@@ -105,13 +105,13 @@ function rowSpan(poly: UvPoint[], y: number) {
   }
   return [Math.floor(left) - 1, Math.ceil(right) + 1];
 }
-function createProjection(key: ProjectionKey | undefined, pixels: Pixels, meshes: THREE.Mesh[], camera: THREE.PerspectiveCamera, width: number, height: number): StrokeProjection {
+function createProjection(key: ProjectionKey | undefined, pixels: Pixels, meshes: THREE.Mesh[], camera: THREE.Camera, width: number, height: number, visible: THREE.Mesh[]): StrokeProjection {
   const view = camera.clone();
   view.matrixAutoUpdate = false;
   view.matrix.copy(camera.matrixWorld);
   view.updateMatrixWorld(true);
   camera = view;
-  const visibility = new StrokeVisibility(meshes);
+  const visibility = new StrokeVisibility(visible);
   const faces: Face[] = [];
   for (const mesh of meshes) {
     mesh.updateWorldMatrix(true, false);
@@ -158,13 +158,13 @@ export class ProjectedStroke {
   private coveredRows: Uint16Array;
   private coveredOpacity = NaN;
 
-  constructor(public pixels: Pixels, meshes: THREE.Mesh[], camera: THREE.PerspectiveCamera, private width: number, private height: number, cached?: StrokeProjection) {
+  constructor(public pixels: Pixels, meshes: THREE.Mesh[], camera: THREE.Camera, private width: number, private height: number, cached?: StrokeProjection, visible = meshes) {
     this.base = pixels.data.slice();
     this.coverage = new Float32Array(pixels.width * pixels.height);
     this.coveredRows = new Uint16Array(Math.ceil(pixels.width / tileSize) * pixels.height);
-    const key = projectionKey(pixels, meshes, camera, width, height);
+    const key = projectionKey(pixels, meshes, camera, width, height, visible);
     this.projection = cached && key && cached.key && key.length === cached.key.length && key.every((value, i) => value === cached.key![i])
-      ? cached : createProjection(key, pixels, meshes, camera, width, height);
+      ? cached : createProjection(key, pixels, meshes, camera, width, height, visible);
   }
   dab(cx: number, cy: number, brush: Brush, grayscale: boolean) {
     let updated = false;
@@ -194,6 +194,7 @@ export class ProjectedStroke {
       point = new THREE.Vector3(),
       screen = new THREE.Vector3();
     const eye = camera.getWorldPosition(new THREE.Vector3());
+    const parallel = camera instanceof THREE.OrthographicCamera ? camera.getWorldDirection(new THREE.Vector3()) : null;
     const color = new THREE.Color(brush.color);
     color.convertLinearToSRGB();
     const rgb = grayscale ? [brush.value * 255, brush.value * 255, brush.value * 255] : [color.r * 255, color.g * 255, color.b * 255];
@@ -269,7 +270,7 @@ export class ProjectedStroke {
               }
               nx = screen.x;
               ny = screen.y;
-              distance = point.distanceTo(eye);
+              distance = parallel ? point.sub(eye).dot(parallel) : point.distanceTo(eye);
               if (tile) {
                 tile.state[tileOffset] = 1;
                 tile.points[sampleOffset] = nx;
@@ -281,7 +282,7 @@ export class ProjectedStroke {
               sy = (.5 - ny * .5) * this.height;
             const dx = Math.abs(sx - cx) / r,
               dy = Math.abs(sy - cy) / r,
-              d = brush.tool === 'pencil' ? Math.max(dx, dy) : Math.hypot(dx, dy);
+              d = Math.hypot(dx, dy);
             if (d > 1) continue;
             const alpha = brush.opacity * (brush.tool === 'brush' ? Math.min(1, (1 - d) / Math.max(.001, 1 - brush.hardness)) : 1);
             const offset = pi * 4;

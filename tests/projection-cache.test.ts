@@ -9,7 +9,7 @@ import type { Brush } from '../src/projection.ts';
 
 const brush: Brush = { tool: 'brush', size: 128, color: '#bb397f', value: 0.6, opacity: 0.4, hardness: 0.65 };
 function fixture() {
-  const mesh = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 0.5), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+  const mesh = new THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>(new THREE.BoxGeometry(2, 2, 0.5), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
   for (const group of mesh.geometry.groups) group.materialIndex = 0;
   mesh.rotation.y = 0.2;
   mesh.updateMatrixWorld();
@@ -31,7 +31,7 @@ test('successive strokes reuse surface samples but keep paint, alpha and coverag
   paint(new ReferenceStroke(expected, meshes, camera, 320, 240));
   let calls = 0;
   const visible = StrokeVisibility.prototype.visible;
-  t.mock.method(StrokeVisibility.prototype, 'visible', function (...args: Parameters<typeof visible>) {
+  t.mock.method(StrokeVisibility.prototype, 'visible', function (this: StrokeVisibility, ...args: Parameters<typeof visible>) {
     calls++;
     return visible.apply(this, args);
   });

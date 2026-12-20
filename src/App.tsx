@@ -2,16 +2,18 @@ import { useEffect, useReducer, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { Download, X } from 'lucide-react';
 import { Studio } from './studio';
-import { gridSize } from './maps';
 import type { MapKind } from './maps';
 import { exportMaps } from './export';
 import { decodeProject, restoreProject, saveProject, defaultProjectUI, readSessionHandoff, finishSessionHandoff } from './project';
 import type { ProjectUI } from './project';
-import { EditorPanel } from './ui/EditorPanel';
+import { EditorPanel, TextureEditor } from './ui/EditorPanel';
+import { TextureDivider } from './ui/TextureDivider';
 import { RenderPanel } from './ui/RenderPanel';
 import { ProjectMenu } from './ui/ProjectMenu';
+import { SettingsMenu } from './ui/SettingsMenu';
 import { EditMenu } from './ui/EditMenu';
-import { ModelMenu } from './ui/ModelMenu';
+import { ViewControls } from './ui/ViewControls';
+import { SceneTools, ObjectList } from './ui/SceneTools';
 import { captureDevSession } from './devSession';
 let devSession = import.meta.hot ? captureDevSession() : undefined;
 export default function App() {
@@ -24,22 +26,23 @@ export default function App() {
   const [, redraw] = useReducer(n => n + 1, 0),
     [error, setError] = useState(''),
     [busy, setBusy] = useState(() => Boolean(sessionStorage.getItem('pixel-workshop-handoff'))),
+    [exportAll, setExportAll] = useState(false),
     [exportOpen, setExportOpen] = useState(false),
+    [renderOpen, setRenderOpen] = useState(false),
     [exportProcessed, setExportProcessed] = useState(false);
   const exportTrigger = useRef<HTMLButtonElement>(null);
+  const editTextureTrigger = useRef<HTMLButtonElement>(null);
+  const closeTextureEditor = () => {
+    studio.current?.setTextureEditing(false);
+    editTextureTrigger.current?.focus({ preventScroll: true });
+  };
   const projectInput = useRef<HTMLInputElement>(null),
     saveAction = useRef<() => void>(() => { }),
     busyRef = useRef(busy);
-  const [compactHeader, setCompactHeader] = useState(() => window.matchMedia('(max-width:760px)').matches);
-  useEffect(() => {
-    const query = window.matchMedia('(max-width:760px)'),
-      update = () => setCompactHeader(query.matches);
-    query.addEventListener('change', update);
-    return () => query.removeEventListener('change', update);
-  }, []);
   const reduced = useReducedMotion();
   const s = studio.current;
   const applyUI = (ui: ProjectUI) => {
+    setExportAll(false);
     setExportProcessed(ui.exportProcessed);
     setExportOpen(ui.exportOpen);
   };
@@ -97,9 +100,18 @@ export default function App() {
     return cleanup;
   }, []);
   useEffect(() => {
+    const onPointer = (event: PointerEvent) => {
+      const s = studio.current;
+      if (!s?.transformEntry || (event.target instanceof Element && event.target.closest('.transform-entry'))) return;
+      if (event.target === s.renderer.domElement) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      s.finishEntry(event.button !== 2);
+    };
     const onKey = (e: KeyboardEvent) => {
       const s = studio.current;
-      if (!s) return;
+      if (!s || document.querySelector('dialog[open]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         if (!busyRef.current) saveAction.current();
@@ -110,17 +122,59 @@ export default function App() {
         if (!busyRef.current) projectInput.current?.click();
         return;
       }
-      if (busyRef.current || /INPUT|TEXTAREA|SELECT/.test((e.target as HTMLElement).tagName)) return;
+      if (busyRef.current || e.defaultPrevented || e.isComposing || /INPUT|TEXTAREA|SELECT/.test((e.target as HTMLElement).tagName)) return;
+      const key = e.key.toLowerCase();
+      const command = e.ctrlKey || e.metaKey;
+      if (e.key === 'Delete' && !s.transformEntry && !command && !e.altKey && !e.shiftKey) {
+        if (!s.objects.length || s.transform.dragging || s.paintingStroke ||
+          (e.target as HTMLElement).isContentEditable || document.querySelector('.export-panel, .color-popover, [role="menu"]')) return;
+        e.preventDefault();
+        if (!e.repeat) s.removeObject(s.current);
+        return;
+      }
+      if (!e.altKey && s.objects.length && !s.transform.dragging) {
+        if (s.transformEntry && !command && (key === 'enter' || key === 'escape')) {
+          if (key === 'enter' && (e.target as Element).closest?.('.transform-entry button')) return;
+          e.preventDefault();
+          if (key === 'escape' || s.transformEntry.valid) s.finishEntry(key === 'enter');
+          return;
+        }
+        const letter = /^Key[GRSXYZ]$/.test(e.code) ? e.code.slice(-1).toLowerCase() : key;
+        const mode = letter === 'g' ? 'translate' : letter === 'r' ? 'rotate' : letter === 's' ? 'scale' : undefined;
+        if (!command && mode && s.model.visible) {
+          e.preventDefault();
+          if (!e.repeat) s.startEntry(mode);
+          return;
+        }
+        // During a command, physical numpad digits enter values even with Num Lock off.
+        const typed = /^Numpad[0-9]$/.test(e.code) ? e.code.slice(-1)
+          : e.code === 'NumpadDecimal' ? '.' : letter;
+        if (!command && (s.transformEntry || !e.code.startsWith('Numpad')) && s.typeTransform(typed)) {
+          e.preventDefault();
+          return;
+        }
+        const axis = { Numpad1: 'z', Numpad3: 'x', Numpad7: 'y' }[e.code] as 'x' | 'y' | 'z' | undefined;
+        if (axis || e.code === 'Numpad5') {
+          e.preventDefault();
+          if (axis) s.navigation.snap(axis, command ? -1 : 1);
+          else s.navigation.toggleProjection();
+          return;
+        }
+      }
       if (e.key === 'Escape') {
         setExportOpen(false);
-        s.cancelColorPick();
+        if (s.cancelColorPick() || exportTrigger.current?.getAttribute('aria-controls')) return;
+        if (s.mode !== 'paint') {
+          s.transform.reset();
+          s.setMode('paint');
+        } else if (s.textureEditing) closeTextureEditor();
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      if (command && (key === 'z' || e.code === 'KeyZ')) {
         e.preventDefault();
         e.shiftKey ? s.redo() : s.undo();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+      if (command && (key === 'y' || e.code === 'KeyY')) {
         e.preventDefault();
         s.redo();
         return;
@@ -128,13 +182,13 @@ export default function App() {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tools = {
         b: 'brush',
-        p: 'pencil',
         e: 'eraser',
         i: 'pick',
         h: 'hand'
       } as const;
-      const key = e.key.toLowerCase();
       if (key in tools) s.setTool(tools[key as keyof typeof tools]);
+      const modes = { q: 'paint', w: 'translate' } as const;
+      if (key in modes && s.objects.length) s.setMode(modes[key as keyof typeof modes]);
       if (key === 'f') {
         s.frameModel();
         s.dirty = true;
@@ -147,16 +201,18 @@ export default function App() {
       }
     };
     const unload = (e: BeforeUnloadEvent) => {
-      if (studio.current?.dirty || studio.current?.hasPendingPaint) {
+      if (studio.current?.dirty || studio.current?.transformEntry || studio.current?.hasPendingPaint) {
         e.preventDefault();
         e.returnValue = '';
       }
     };
+    window.addEventListener('pointerdown', onPointer, true);
     window.addEventListener('keydown', onKey);
     window.addEventListener('beforeunload', unload);
     const blur = () => studio.current?.endStroke();
     window.addEventListener('blur', blur);
     return () => {
+      window.removeEventListener('pointerdown', onPointer, true);
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('beforeunload', unload);
       window.removeEventListener('blur', blur);
@@ -192,6 +248,7 @@ export default function App() {
     });
   };
   const openProject = (file: File) => {
+    studio.current?.finishEntry();
     studio.current?.endStroke();
     if (studio.current?.dirty && !window.confirm('Open this project and replace the current unsaved work? Save a project first to keep it.')) return;
     void run(async () => {
@@ -203,6 +260,7 @@ export default function App() {
   };
   const newProject = () => {
     if (!s) return;
+    s.finishEntry();
     s.endStroke();
     if (s.dirty && !window.confirm('Create a new project and discard unsaved changes? Save the current project first to keep it.')) return;
     s.newProject();
@@ -220,16 +278,18 @@ export default function App() {
     uploadKind.current = kind;
     mapInput.current?.click();
   };
-  const loadModel = (file: File) => run(async () => {
-    await studio.current?.loadModel(file);
-  });
-  const [gw, gh] = s ? gridSize(s.maps.diffuse.width, s.maps.diffuse.height, s.processing.texels) : [128, 128];
-  const modelControl = <ModelMenu
-    studio={s}
-    busy={busy}
-    onOpen={() => modelInput.current?.click()}
-    onExpand={() => setExportOpen(false)}
-  />;
+  const loadModels = (files: File[]) => {
+    if (!files.length) return;
+    s?.endStroke();
+    if (s?.dirty && !s.objects.length && (s.history.past.length || s.history.future.length)
+      && files.every(file => /\.pxwork$/i.test(file.name))
+      && !window.confirm('Adding objects with their own maps will replace the unsaved textures in this empty scene. Continue?')) return;
+    void run(async () => {
+      await studio.current?.importModels(files);
+    });
+  };
+  const all = exportAll && (s?.objects.length ?? 0) > 1;
+  const grid = s?.processing.enabled && s.processing.texels > 1 ? s.processed.diffuse : undefined;
   return <div className="app-shell">
     <header className="topbar">
       <div className="brand"><h1>Texelpad</h1></div>
@@ -243,11 +303,13 @@ export default function App() {
           onExpand={() => setExportOpen(false)}
         />
         <EditMenu studio={s} busy={busy} onExpand={() => setExportOpen(false)} />
-        {!compactHeader && modelControl}
+        <SettingsMenu studio={s} busy={busy} onExpand={() => setExportOpen(false)} />
       </div>
       <div className="topbar-end">
         <button
           ref={exportTrigger}
+          aria-label="Export"
+          title="Export"
           className="button primary"
           disabled={!s || busy}
           onClick={() => setExportOpen(!exportOpen)}
@@ -297,6 +359,15 @@ export default function App() {
                 <X size={16} />
               </button>
             </div>
+            {s && s.objects.length > 1 && <select
+              className="export-scope"
+              aria-label="Objects to export"
+              value={all ? 'all' : 'active'}
+              onChange={e => setExportAll(e.target.value === 'all')}
+            >
+              <option value="active">{s.modelName}</option>
+              <option value="all">All objects ({s.objects.length})</option>
+            </select>}
             <fieldset aria-label="Maps to export">
               <label className={`export-choice ${!exportProcessed ? 'selected' : ''}`}>
                 <input
@@ -305,7 +376,7 @@ export default function App() {
                   checked={!exportProcessed}
                   onChange={() => setExportProcessed(false)}
                 />
-                <span><strong>Original</strong><small>All brushwork before pixelisation</small></span>
+                <span><strong>Original</strong><small>Brushwork before color and grid adjustments</small></span>
               </label>
               <label className={`export-choice ${exportProcessed ? 'selected' : ''}`}>
                 <input
@@ -317,7 +388,8 @@ export default function App() {
                 <span>
                   <strong>Pixel grid</strong>
                   <small>
-                    {s?.processing.enabled ? `${gw}×${gh}, grid-sampled maps` : 'Processing is off: original sizes'}
+                    {all ? 'Uses each object’s color and grid settings'
+                      : grid ? `${grid.width}×${grid.height} · Preview colors` : 'Original map sizes · Preview colors'}
                   </small>
                 </span>
               </label>
@@ -327,7 +399,7 @@ export default function App() {
               disabled={busy}
               onClick={() => run(async () => {
                 if (s) {
-                  await exportMaps(s, exportProcessed);
+                  await exportMaps(s, exportProcessed, all);
                   setExportOpen(false);
                 }
               })}
@@ -336,7 +408,6 @@ export default function App() {
           </motion.div>}
         </AnimatePresence>
       </div>
-      {compactHeader && modelControl}
     </header>
     <input
       ref={projectInput}
@@ -353,15 +424,12 @@ export default function App() {
     <input
       ref={modelInput}
       type="file"
-      accept=".obj,.fbx"
+      multiple
+      accept=".obj,.fbx,.pxwork"
       className="file-input"
       aria-label="Model file"
       onChange={e => {
-        const f = e.target.files?.[0];
-        if (f) {
-          s?.endStroke();
-          if (!s?.meshes.length || !s.dirty || window.confirm('Open a new model and discard unsaved maps?')) loadModel(f);
-        }
+        loadModels(Array.from(e.target.files ?? []));
         e.target.value = '';
       }}
     />
@@ -381,25 +449,32 @@ export default function App() {
     />
     <main className="workspace" inert={busy || undefined}>
       <EditorPanel
+        editTrigger={editTextureTrigger}
         studio={s}
         busy={busy}
         onMapUpload={requestMap}
         onBrushChange={brushChange}
-      />
+      >
+        {s && <ObjectList studio={s} busy={busy} onAdd={() => modelInput.current?.click()} onOpenDialog={() => setExportOpen(false)} />}
+      </EditorPanel>
+      {s?.textureEditing && <>
+        <TextureDivider />
+        <TextureEditor studio={s} />
+      </>}
       <section className="studio-panel" aria-label="Studio">
         <div
           ref={host}
-          className={`viewport tool-${s?.brush.tool ?? 'pencil'}`}
+          className={`viewport tool-${s?.mode === 'paint' ? s.brush.tool : s?.mode}`}
           onDragOver={e => e.preventDefault()}
           onDrop={e => {
             e.preventDefault();
-            const f = e.dataTransfer.files[0];
+            const files = Array.from(e.dataTransfer.files);
+            const f = files[0];
             if (!f) return;
-            if (/\.pxwork$/i.test(f.name)) {
+            if (/\.pxwork$/i.test(f.name) && files.length === 1 && !s?.objects.length) {
               openProject(f);
-            } else if (/\.(obj|fbx)$/i.test(f.name)) {
-              s?.endStroke();
-              if (!s?.meshes.length || !s.dirty || window.confirm('Replace the model and unsaved maps?')) loadModel(f);
+            } else if (/\.(obj|fbx|pxwork)$/i.test(f.name)) {
+              loadModels(files);
             } else run(async () => {
               await studio.current?.loadMap(f, studio.current.active);
             });
@@ -407,13 +482,15 @@ export default function App() {
         >
           <div
             ref={cursorRef}
-            className={`brush-cursor ${s?.brush.tool === 'pencil' ? 'square' : ''}`}
+            className="brush-cursor"
             style={{
               width: s?.brush.size ?? 24,
               height: s?.brush.size ?? 24
             }}
           />
         </div>
+        {s && s.objects.length > 0 && <SceneTools studio={s} />}
+        <ViewControls studio={s} renderOpen={renderOpen} onToggleRender={() => setRenderOpen(open => !open)} />
         <div className="viewport-bottom">
           <label
             className="viewport-button wireframe-toggle"
@@ -430,7 +507,7 @@ export default function App() {
         </div>
         {busy && <div className="busy-overlay" role="status">Processing file…</div>}
       </section>
-      <RenderPanel studio={s} busy={busy} />
+      <RenderPanel studio={s} busy={busy} open={renderOpen} />
     </main>
     {error && <div className="error-banner" role="alert">
       <span>{error}</span>

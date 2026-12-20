@@ -12,7 +12,7 @@ const settings = {
   levels: 256
 };
 const brush = {
-  tool: 'pencil' as const,
+  tool: 'brush' as const,
   size: 500,
   opacity: 1,
   color: '#ff0000',

@@ -1,7 +1,8 @@
+import { setTestModel } from './fixtures/demo';
 import { reportResults } from './browser-report';
 import * as THREE from 'three';
 import { Studio } from '../src/studio';
-import { blankMap, canvasOf, copyPixels, MAPS } from '../src/maps';
+import { blankMap, copyPixels, MAPS } from '../src/maps';
 import { ProjectedStroke } from '../src/projection';
 import { createArchive } from '../src/export';
 import { unzipSync } from 'three/addons/libs/fflate.module.js';
@@ -11,6 +12,7 @@ const results: {
   detail?: string;
 }[] = [];
 const s = new Studio(document.querySelector<HTMLDivElement>('#studio')!, () => {}, () => {}, () => {});
+s.setMaterialMode('material');
 const expect = (ok: unknown, message: string) => {
   if (!ok) throw Error(message);
 };
@@ -37,8 +39,8 @@ for (let i = 0; i < uv.count; i++) {
     v = uv.getY(i);
   uv.setXY(i, .12 + .35 * u + .09 * v, .14 + .06 * u + .29 * v);
 }
-s.setModel(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial()));
-s.maps = {
+setTestModel(s, new THREE.Mesh(geometry, new THREE.MeshBasicMaterial()));
+s.current.maps = {
   diffuse: blankMap('diffuse', 128, 128),
   spec: blankMap('spec', 64, 96),
   glow: blankMap('glow', 256, 64)
@@ -111,13 +113,13 @@ async function run() {
       texels
     });
     s.refresh();
-    assertRed(s.textures.diffuse);
+    assertRed(s.current.textures.diffuse);
   });
   await check('Undo and redo restore the stroke and regenerated gutters', () => {
     s.undo();
     expect(s.maps.diffuse.data.every((v, i) => v === before.data[i]), 'Undo changed source');
     s.redo();
-    assertRed(s.textures.diffuse);
+    assertRed(s.current.textures.diffuse);
   });
   await check('All three maps use the same grid with independent resolutions', () => {
     for (const k of MAPS) {
@@ -130,7 +132,7 @@ async function run() {
       s.refresh(k);
       expect(s.processed[k].width === s.processed.diffuse.width && s.processed[k].height === s.processed.diffuse.height, 'Map grids differ');
     }
-    assertRed(s.textures.diffuse);
+    assertRed(s.current.textures.diffuse);
   });
   await check('Original and pixel-grid exports preserve the seam fix without editing source maps', async () => {
     const originals = MAPS.map(k => s.maps[k].data.slice());
@@ -172,8 +174,9 @@ async function run() {
   // Import a standalone FBX fixture and paint from two camera angles.
   await check('FBX cube supports edge painting and rendering', async () => {
     const bytes = await (await fetch('/tests/fixtures/cube.fbx')).arrayBuffer();
-    await s.loadModel(new File([bytes], 'cube.fbx'));
-    expect(s.triangles === 12, 'FBX cube did not load all 12 triangles');
+    s.newProject();
+    await s.importModels([new File([bytes], 'cube.fbx')]);
+    expect(s.current.triangles === 12, 'FBX cube did not load all 12 triangles');
     s.setProcessing({
       texels: 8
     });

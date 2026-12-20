@@ -29,7 +29,7 @@ uniform int dabCount;
 uniform float radius;
 uniform float opacity;
 uniform float hardness;
-uniform int tool;
+uniform bool isBrush;
 out vec4 result;
 void main() {
   vec2 screen=rect.xy+gl_FragCoord.xy/mapSize*rect.zw;
@@ -37,8 +37,8 @@ void main() {
   for (int i=0; i<${MAX_DABS}; i++) {
     if (i>=dabCount) break;
     vec2 delta=abs(screen-dabs[i])/radius;
-    float d=tool==0 ? max(delta.x,delta.y) : length(delta);
-    if (d<=1.0) alpha=max(alpha,opacity*(tool==1 ? min(1.0,(1.0-d)/max(.001,1.0-hardness)) : 1.0));
+    float d=length(delta);
+    if (d<=1.0) alpha=max(alpha,opacity*(isBrush ? min(1.0,(1.0-d)/max(.001,1.0-hardness)) : 1.0));
   }
   result=vec4(alpha);
 }
@@ -52,13 +52,14 @@ uniform sampler2D nodes;
 uniform sampler2D triangles;
 uniform int nodeCount;
 uniform mat4 viewProjection;
+uniform vec3 parallelDirection;
 uniform vec2 viewport;
 uniform vec2 dabs[${MAX_DABS}];
 uniform int dabCount;
 uniform float radius;
 uniform float opacity;
 uniform float hardness;
-uniform int tool;
+uniform bool isBrush;
 flat in int face;
 out vec4 result;
 
@@ -105,9 +106,11 @@ vec3 weights(vec2 p, vec2 a, vec2 b, vec2 c) {
   return vec3(s,v,1.0-s-v);
 }
 bool visible(vec3 point, int ownTriangle) {
-  float distance = length(point);
+  bool parallel = dot(parallelDirection,parallelDirection) > 0.5;
+  float distance = parallel ? dot(point,parallelDirection) : length(point);
   float tolerance = max(1e-6, distance*1e-6);
-  vec3 direction = point/distance;
+  vec3 direction = parallel ? parallelDirection : point/distance;
+  vec3 origin = parallel ? point-direction*distance : vec3(0.0);
   // Avoid 0*infinity at axis-aligned slab boundaries.
   vec3 inv = vec3(direction.x == 0.0 ? 1e30 : 1.0/direction.x,
     direction.y == 0.0 ? 1e30 : 1.0/direction.y,
@@ -116,13 +119,14 @@ bool visible(vec3 point, int ownTriangle) {
   if (ownTriangle >= 0) {
     vec3 normal=entry(triangles,ownTriangle*3).xyz;
     float side=entry(triangles,ownTriangle*3+1).w;
+    if (parallel) normal=cross(entry(triangles,ownTriangle*3+1).xyz,entry(triangles,ownTriangle*3+2).xyz);
     float facing=dot(direction,normal);
     hit=facing!=0.0 && (facing<0.0 || side==1.0);
   }
   int n = 0;
   while (n < nodeCount) {
     vec4 lo = entry(nodes,n*2), hi = entry(nodes,n*2+1);
-    vec3 t0 = (lo.xyz-vec3(tolerance))*inv, t1 = (hi.xyz+vec3(tolerance))*inv;
+    vec3 t0 = (lo.xyz-origin-vec3(tolerance))*inv, t1 = (hi.xyz-origin+vec3(tolerance))*inv;
     vec3 near = min(t0,t1), far = max(t0,t1);
     float start = max(max(near.x,near.y),near.z);
     float end = min(min(far.x,far.y),far.z);
@@ -138,6 +142,13 @@ bool visible(vec3 point, int ownTriangle) {
       vec4 normal = entry(triangles,(first+i)*3);
       vec4 cross1 = entry(triangles,(first+i)*3+1);
       vec3 cross2 = entry(triangles,(first+i)*3+2).xyz;
+      if (parallel) {
+        vec3 delta=origin-normal.xyz, edge1=cross1.xyz, edge2=cross2;
+        normal.xyz=cross(edge1,edge2);
+        normal.w=dot(delta,normal.xyz);
+        cross1.xyz=cross(delta,edge2);
+        cross2=cross(edge1,delta);
+      }
       float determinant = dot(direction,normal.xyz);
       if (determinant == 0.0 || (determinant > 0.0 && cross1.w == 0.0)) continue;
       float sign = determinant > 0.0 ? 1.0 : -1.0;
@@ -173,8 +184,8 @@ void main() {
   for (int i=0; i<${MAX_DABS}; i++) {
     if (i>=dabCount) break;
     vec2 delta=abs(screen-dabs[i])/radius;
-    float d=tool==0 ? max(delta.x,delta.y) : length(delta);
-    if (d<=1.0) alpha=max(alpha,opacity*(tool==1 ? min(1.0,(1.0-d)/max(.001,1.0-hardness)) : 1.0));
+    float d=length(delta);
+    if (d<=1.0) alpha=max(alpha,opacity*(isBrush ? min(1.0,(1.0-d)/max(.001,1.0-hardness)) : 1.0));
   }
   if (alpha<=0.0 || !visible(point,int(uv.w))) discard;
   result=vec4(alpha);
@@ -218,6 +229,7 @@ precision highp usampler2D;
 uniform sampler2D painted;
 uniform usampler2D sampling;
 uniform sampler2D quantization;
+uniform int saturation;
 uniform bool srgb;
 out vec4 result;
 void main() {
@@ -228,6 +240,10 @@ void main() {
   result=texelFetch(painted,ivec2(int(index%width),int(index/width)),0);
   int cell=(p.y & 7)*8+(p.x & 7);
   ivec3 rgb=ivec3(floor(result.rgb*255.0+.5));
+  if (saturation != 0) {
+    int gray=(rgb.r*2126+rgb.g*7152+rgb.b*722+5000)/10000;
+    rgb=clamp((rgb*100+(rgb-gray)*saturation+50)/100,0,255);
+  }
   result.rgb=vec3(texelFetch(quantization,ivec2(rgb.r,cell),0).r,
     texelFetch(quantization,ivec2(rgb.g,cell),0).r,
     texelFetch(quantization,ivec2(rgb.b,cell),0).r);

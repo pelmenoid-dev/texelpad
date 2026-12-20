@@ -36,12 +36,12 @@ function fixture(grayscale = false, size = 96) {
   return { actual, expected, stroke, queue, add };
 }
 
-for (const tool of ['pencil', 'brush', 'eraser'] as const) {
+for (const [tool, hardness] of [['brush', 1], ['brush', brush.hardness], ['eraser', 1]] as const) {
   for (const grayscale of [false, true]) {
-    test(`queued ${tool} ${grayscale ? 'mask' : 'diffuse'} preserves rapid input and brush snapshots`, t => {
+    test(`queued ${tool} (hardness ${hardness}) ${grayscale ? 'mask' : 'diffuse'} preserves rapid input and brush snapshots`, t => {
       const f = fixture(grayscale);
       const before = f.actual.data.slice();
-      const settings = { ...brush, tool };
+      const settings = { ...brush, tool, hardness };
       for (let i = 0; i < 20; i++) {
         settings.size = i % 3 === 0 ? 128 : 40;
         settings.opacity = 0.2 + i / 30;

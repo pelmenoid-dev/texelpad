@@ -1,3 +1,4 @@
+import { setTestModel } from './fixtures/demo';
 import * as THREE from 'three';
 import { Studio } from '../src/studio';
 import { GpuPainter, GpuStroke } from '../src/gpu-paint';
@@ -34,13 +35,14 @@ function pointer(type: string, x = 150, y = 150, id = 1, target = canvas, extra:
 }
 function reset() {
   s.newProject();
+  s.setMaterialMode('material');
   s.maps.diffuse = blankMap('diffuse', 256, 128);
   s.setProcessing({ enabled: false });
   Object.assign(s.brush, brush);
 }
 async function run() {
-  for (const tool of ['pencil', 'brush', 'eraser'] as const) for (const mask of [false, true]) {
-    await check(`Direct GPU ${tool}, ${mask ? 'mask' : 'diffuse'} matches CPU on rectangular alpha maps`, () => {
+  for (const [tool, hardness] of [['brush', 1], ['brush', brush.hardness], ['eraser', 1]] as const) for (const mask of [false, true]) {
+    await check(`Direct GPU ${tool} (hardness ${hardness}), ${mask ? 'mask' : 'diffuse'} matches CPU on rectangular alpha maps`, () => {
       const actual = blankMap('diffuse', 127, 63);
       for (let i = 0; i < actual.data.length; i++) actual.data[i] = (i * 13 + 137) % 256;
       const expected = copyPixels(actual), rect = textureRect(300, 300, 127, 63), cpu = new TextureStroke(expected, rect);
@@ -48,7 +50,7 @@ async function run() {
       expect(gpu, 'Direct GPU path unavailable');
       try {
         for (let i = 0; i < 40; i++) {
-          const x = 50 + i * 5, y = 140 + Math.sin(i) * 25, b = { ...brush, tool, size: 128 };
+          const x = 50 + i * 5, y = 140 + Math.sin(i) * 25, b = { ...brush, tool, hardness, size: 128 };
           for (const _ of cpu.dabSteps(x, y, b, mask)) { /* Drain. */ }
           for (const _ of gpu.dabSteps(x, y, b)) { /* Drain. */ }
         }
@@ -81,12 +83,12 @@ async function run() {
     pointer('pointerup', 600, 300, 1, s.renderer.domElement);
     expect(captures.has(1), 'Viewport stole texture pointer ownership');
     pointer('pointercancel');
-    expect(!captures.size && s.history.past.length === 1, 'Cancellation did not commit exactly once');
+    expect(!captures.size && Number(s.history.past.length) === 1, 'Cancellation did not commit exactly once');
     expect(s.maps.diffuse.data[(64 * 256 + 20) * 4] === 212, 'Unrelated input painted');
   });
   await check('Map changes finish queued texture paint before switching; pick samples original bytes', () => {
     reset();
-    s.brush.tool = 'pencil'; s.brush.color = '#ff0000'; s.brush.opacity = 1;
+    s.brush.tool = 'brush'; s.brush.hardness = 1; s.brush.color = '#ff0000'; s.brush.opacity = 1;
     pointer('pointerdown'); pointer('pointermove', 200, 150);
     s.selectMap('spec');
     expect(!captures.size && s.history.past[0]?.kind === 'diffuse', 'Map switch lost pending paint');
@@ -121,19 +123,19 @@ async function run() {
     finally { engine.paint = original; engine.reset(); }
     expect(s.history.past.length === 1 && !captures.size && s.controls.enabled, 'Recovery leaked ownership');
   });
-  await check('A one-pixel pencil edits the addressed preview cell, including coarse grids and tiny source maps', () => {
+  await check('A one-pixel brush edits the addressed preview cell, including coarse grids and tiny source maps', () => {
     for (const sourceWidth of [16, 512]) for (const gpu of [true, false]) {
       reset();
       s.maps.diffuse = blankMap('diffuse', sourceWidth, sourceWidth);
       s.setProcessing({ enabled: true, texels: 4, levels: 256 });
-      Object.assign(s.brush, { tool: 'pencil', size: 1, opacity: 1, color: '#ff0000' });
+      Object.assign(s.brush, { tool: 'brush', hardness: 1, size: 1, opacity: 1, color: '#ff0000' });
       const engine = Reflect.get(s, 'gpuPainter') as GpuPainter;
       if (!gpu) Object.defineProperty(engine, 'supported', { configurable: true, value: false });
       try {
         const { width, height } = s.processed.diffuse, x = 123.2, y = 163.7;
         pointer('pointerdown', x, y); pointer('pointerup', x, y);
         const i = (Math.floor(y / 300 * height) * width + Math.floor(x / 300 * width)) * 4;
-        expect(s.processed.diffuse.data[i] === 255 && s.processed.diffuse.data[i + 1] === 0, `One-pixel pencil missed the displayed cell (${sourceWidth}, ${gpu})`);
+        expect(s.processed.diffuse.data[i] === 255 && s.processed.diffuse.data[i + 1] === 0, `One-pixel brush missed the displayed cell (${sourceWidth}, ${gpu})`);
       } finally { if (!gpu) Reflect.deleteProperty(engine, 'supported'); }
     }
   });
@@ -150,7 +152,7 @@ async function run() {
   });
   await check('GPU painting covers a concave corner at native, coarse and fractional grids', () => {
     const { group, camera } = paintCorner();
-    s.setModel(group, false); s.camera.copy(camera);
+    setTestModel(s, group, false); s.camera.copy(camera);
     s.maps.diffuse = blankMap('diffuse', 128, 128);
     const original = s.material, material = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, toneMapped: false });
     const scene = new THREE.Scene();
@@ -164,13 +166,13 @@ async function run() {
     };
     const previous = s.renderer.getRenderTarget(), background = s.renderer.getClearColor(new THREE.Color());
     try {
-      for (const _ of gpu.dabSteps(200, 200, { ...brush, tool: 'pencil', size: 2000, opacity: 1, color: '#ff0000' })) { /* Drain. */ }
+      for (const _ of gpu.dabSteps(200, 200, { ...brush, hardness: 1, size: 2000, opacity: 1, color: '#ff0000' })) { /* Drain. */ }
       gpu.commit();
       s.renderer.setClearColor(0);
       const coverage = render(null);
       for (const texels of [1, 4, 8, 17.3]) {
         s.setProcessing({ enabled: true, texels, levels: 256 });
-        const pixels = render(s.textures.diffuse);
+        const pixels = render(s.current.textures.diffuse);
         let checked = 0, missing = 0;
         for (let i = 0; i < pixels.length; i += 4) if (coverage[i] > 250) {
           checked++;
