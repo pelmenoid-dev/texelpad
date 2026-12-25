@@ -57,11 +57,17 @@ Drag with the right mouse button or drag the colored axes to orbit. Click an axi
 
 The cube switches projection. The button below it frames all visible objects (**F**). Use the wheel to zoom and the middle mouse button to pan. On a touchscreen, pinch to zoom or move two fingers together to pan.
 
-### Remove and restore objects
+### Rename, replace or remove an object
 
-Press **Delete** to remove the selected object immediately. The trash button on an object's row asks for confirmation first.
+Open the three-dot menu beside the eye on the row you want to change. This works even if another object is selected.
 
-**Ctrl+Z** restores a removed object and its maps, even after deleting the last object. **Ctrl+Shift+Z** repeats the removal. Paint and transform history follow the selected object and editing mode. Removal history works across modes for the current session, up to 30 removals with a 512 MB map and history budget. Removed objects stay out of saved projects and exports.
+- **Rename** lets you edit the name in place. Press **Enter** to save or **Esc** to cancel. The new name appears in saved projects and texture exports.
+- **Replace** opens a file picker for one OBJ, FBX or `.pxwork` file. If the file contains several objects, choose one in the dialog. The replacement keeps the row position, visibility, position in the scene, rotation and scale.
+- **Remove** asks for confirmation. Pressing **Delete** removes the selected object immediately.
+
+When replacing geometry, **Keep current maps** preserves all three maps, their paint history, pixelisation and color settings. The new mesh uses its own UVs, so check that the texture still lines up. Choose **Start with blank maps** for a fresh OBJ or FBX, or **Use maps from project** to bring in a saved object's maps, history and adjustments.
+
+Use **Ctrl+Z** to undo a rename, replacement or removal in any mode. **Ctrl+Shift+Z** redoes it. These actions share a session history of up to 30 changes with a 512 MB budget for retained maps and paint history. Paint and transform history follow the selected object and editing mode. Saved projects and exports include only the objects currently in the scene.
 
 ## Painting
 

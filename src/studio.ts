@@ -19,11 +19,15 @@ import { TextureStroke, textureRect } from './texture-stroke';
 import type { TextureRect } from './texture-stroke';
 import { GpuPainter, GpuStroke } from './gpu-paint';
 import { paddedIndex } from './uv-padding';
-import { importObjects, PaintObject, placeImportedObjects, projectByteLimit } from './paint-object';
-import { importProjectObjects } from './project';
+import { PaintObject, placeImportedObjects, projectByteLimit, uniqueObjectName } from './paint-object';
+import { readObjectFile } from './project';
 import { createDiffusePalette, createGrayPalettes, grayHex, isPaletteColor } from './palettes';
 export type ViewportMode = 'paint' | 'translate' | 'rotate' | 'scale';
+type ObjectEdit = Removal
+  | { kind: 'rename'; item: PaintObject; name: string }
+  | { kind: 'replacement'; item: PaintObject; replacement: PaintObject; split: boolean };
 type Removal = {
+  kind: 'removal';
   item: PaintObject;
   index: number;
   selected: boolean;
@@ -663,19 +667,18 @@ export class Studio {
     let selected = 0;
     try {
       for (const file of files) {
-        const project = /\.pxwork$/i.test(file.name);
-        const items = project ? await importProjectObjects(file) : await importObjects(file, available);
+        const { items, fromProject } = await readObjectFile(file, available);
         const previous = [...existing, ...added];
         added.push(...items);
         // Raw geometry starts with a copy of the current grid. Project objects
         // already own the settings that produced their saved appearance.
-        if (!project) for (const item of items) {
+        if (!fromProject) for (const item of items) {
           Object.assign(item.processing, this.processing);
           // Only the first model that takes over a prepared texture inherits its corrections.
           if (!prepared || item !== items[0]) delete item.processing.colors;
         }
         // Only a raw model needs a texture set from the empty document.
-        if (prepared && !project) {
+        if (prepared && !fromProject) {
           items[0].maps = this.maps;
           items[0].history = this.history;
           prepared = false;
@@ -698,7 +701,7 @@ export class Studio {
       throw error;
     }
     if (existing.length) {
-      this.clearRemovalRedo();
+      this.clearObjectRedo();
       this.objects.push(...added);
       for (const item of added) this.scene.add(item.model);
       this.rebuildWireframe();
@@ -735,28 +738,115 @@ export class Studio {
     this.dirty = true;
     this.changed();
   }
-  private removals: { past: Removal[]; future: Removal[] } = { past: [], future: [] };
+  private objectEdits: { past: ObjectEdit[]; future: ObjectEdit[] } = { past: [], future: [] };
 
-  private clearRemovalRedo() {
-    // The restored models are live. Only the temporary empty documents are detached.
-    for (const step of this.removals.future) step.empty?.dispose();
-    this.removals.future.length = 0;
+  private clearObjectRedo() {
+    // The old objects are live again. Release only the detached redo targets.
+    for (const step of this.objectEdits.future) {
+      if (step.kind === 'replacement') step.replacement.dispose();
+      if (step.kind === 'removal') step.empty?.dispose();
+    }
+    this.objectEdits.future.length = 0;
   }
 
-  nextRemoval(side: 'past' | 'future') {
-    const step = this.removals[side].at(-1);
+  nextObjectEdit(side: 'past' | 'future') {
+    const step = this.objectEdits[side].at(-1);
     return step && editOrder(step) > editOrder(this.editHistory[side].at(-1)) ? step : undefined;
+  }
+
+  private availableName(value: string, except?: PaintObject) {
+    return uniqueObjectName(value, new Set(this.objects.filter(o => o !== except).map(o => o.modelName)));
+  }
+
+  renameObject(item: PaintObject, value: string) {
+    if (!this.objects.includes(item) || !value.trim()) return;
+    const name = this.availableName(value, item);
+    if (name !== item.modelName) this.applyObjectEdit({ kind: 'rename', item, name });
+  }
+
+  replaceObject(item: PaintObject, replacement: PaintObject, keepMaps: boolean) {
+    if (!this.objects.includes(item) || this.objects.includes(replacement) || !replacement.meshes.length)
+      throw Error('Choose a valid replacement for an object in this scene.');
+    this.endStroke();
+    this.finishEntry();
+    this.endTransform();
+    const otherBytes = this.objects.reduce((n, o) => o === item ? n : n + o.projectBytes, 0);
+    if (otherBytes + (keepMaps ? item : replacement).projectBytes > projectByteLimit)
+      throw Error('The combined maps and history exceed the 512 MB project limit.');
+    if (keepMaps) {
+      // Editable buffers must stay independent of the object retained for Undo.
+      for (const kind of MAPS) replacement.maps[kind] = copyPixels(item.maps[kind]);
+      replacement.history.past = item.history.past.map(change => ({ ...change }));
+      replacement.history.future = item.history.future.map(change => ({ ...change }));
+      Object.assign(replacement.processing, item.processing, { colors: item.processing.colors });
+    }
+    const model = replacement.model;
+    model.position.copy(item.model.position);
+    model.quaternion.copy(item.model.quaternion);
+    model.scale.copy(item.model.scale);
+    model.visible = item.model.visible;
+    model.updateMatrixWorld(true);
+    this.applyObjectEdit({ kind: 'replacement', item, replacement, split: this.current === item && this.textureEditing });
+    if (replacement.unpaintableMeshes) this.warn('Meshes without usable UVs can only be viewed.');
   }
 
   removeObject(item: PaintObject) {
     const index = this.objects.indexOf(item);
     if (index < 0 || this.transform.dragging) return;
-    this.cancelColorPick();
     this.endStroke();
     this.finishEntry();
     this.endTransform();
-    this.clearRemovalRedo();
-    this.detachObject({ item, index, selected: this.current === item, mode: this.mode, split: this.textureEditing });
+    this.applyObjectEdit({ kind: 'removal', item, index, selected: this.current === item, mode: this.mode, split: this.textureEditing });
+  }
+
+  private applyObjectEdit(step: ObjectEdit, action: 'new' | 'undo' | 'redo' = 'new') {
+    const undo = action === 'undo';
+    const { past, future } = this.objectEdits;
+    if (step.kind === 'rename') {
+      const name = this.availableName(step.name, step.item);
+      step.name = step.item.modelName;
+      step.item.modelName = name;
+    } else {
+      this.cancelColorPick();
+      if (step.kind === 'replacement') {
+        const outgoing = undo ? step.replacement : step.item;
+        const incoming = undo ? step.item : step.replacement;
+        // Prepare all new GPU resources before changing the live scene.
+        incoming.material.envMap = this.envTarget.texture;
+        incoming.refresh();
+        incoming.modelName = this.availableName(incoming.modelName, outgoing);
+        this.objects[this.objects.indexOf(outgoing)] = incoming;
+        outgoing.model.removeFromParent();
+        outgoing.releasePreviews();
+        this.scene.add(incoming.model);
+        if (this.current === outgoing) this.current = incoming;
+      } else if (undo) {
+        this.restoreObject(step);
+      } else {
+        this.detachObject(step);
+      }
+      this.syncSceneObjects();
+      if (undo && this.current === step.item && step.split && !this.textureEditing && this.hasTexture) {
+        const mode = this.mode;
+        this.setTextureEditing(true);
+        this.setMode(mode);
+      }
+    }
+    if (action === 'new') this.clearObjectRedo();
+    else (undo ? past : future).pop();
+    (undo ? future : past).push(recordEdit(step));
+    if (!undo) {
+      // Only removals and replacements retain a detached object.
+      const bytesOf = (edit: ObjectEdit) => edit.kind === 'rename' ? 0 : edit.item.projectBytes;
+      let bytes = past.reduce((sum, entry) => sum + bytesOf(entry), 0);
+      while (past.length > 30 || (past.length > 1 && bytes > projectByteLimit)) {
+        const discarded = past.shift()!;
+        bytes -= bytesOf(discarded);
+        if (discarded.kind !== 'rename') discarded.item.dispose();
+      }
+    }
+    this.dirty = true;
+    this.changed();
   }
 
   private detachObject(step: Removal) {
@@ -773,40 +863,24 @@ export class Studio {
       this.current = this.objects.find(other => other.model.visible) ?? this.objects[0];
     }
     item.releasePreviews();
-    const { past } = this.removals;
-    past.push(recordEdit(step));
-    // Bound the undo stack by count and by the same byte budget as a scene.
-    let bytes = past.reduce((sum, entry) => sum + entry.item.projectBytes, 0);
-    while (past.length > 30 || (past.length > 1 && bytes > projectByteLimit)) {
-      const discarded = past.shift()!.item;
-      bytes -= discarded.projectBytes;
-      discarded.dispose();
-    }
-    this.syncSceneAfterRemoval();
   }
 
   private restoreObject(step: Removal) {
     step.item.refresh();
-    this.removals.past.pop();
     if (!this.objects.length) {
       step.empty = this.current;
       step.empty.releasePreviews();
     }
+    step.item.modelName = this.availableName(step.item.modelName);
     this.objects.splice(step.index, 0, step.item);
     this.scene.add(step.item.model);
     if (step.selected) {
       this.current = step.item;
       this.mode = step.mode;
     }
-    this.removals.future.push(recordEdit(step));
-    this.syncSceneAfterRemoval();
-    if (step.selected && step.split && !this.textureEditing && this.hasTexture) {
-      this.setTextureEditing(true);
-      this.setMode(step.mode);
-    }
   }
 
-  private syncSceneAfterRemoval() {
+  private syncSceneObjects() {
     this.gpuPainter.clearSurface();
     this.strokeProjection = undefined;
     this.syncTextureTarget();
@@ -814,8 +888,6 @@ export class Studio {
     this.rebuildWireframe();
     this.updateMaterial();
     this.notifyTextures();
-    this.dirty = true;
-    this.changed();
   }
 
   setMode(mode: ViewportMode) {
@@ -913,7 +985,7 @@ export class Studio {
     this.transformStart = undefined;
     if (!before || this.model.matrix.equals(before)) return;
     const history = this.current.transforms;
-    this.clearRemovalRedo();
+    this.clearObjectRedo();
     history.past.push(recordEdit(before));
     if (history.past.length > 60) history.past.shift();
     history.future.length = 0;
@@ -956,7 +1028,7 @@ export class Studio {
     const next = await readMap(file, kind);
     if (this.mode !== 'paint') this.setMode('paint');
     this.endStroke();
-    this.clearRemovalRedo();
+    this.clearObjectRedo();
     this.history.push({
       kind,
       before: copyPixels(this.maps[kind]),
@@ -972,11 +1044,8 @@ export class Studio {
     if (this.transformEntry) return this.finishEntry(false);
     this.endStroke();
     if (this.transform.dragging) return;
-    const removal = this.nextRemoval('past');
-    if (removal) {
-      this.cancelColorPick();
-      return this.restoreObject(removal);
-    }
+    const edit = this.nextObjectEdit('past');
+    if (edit) return this.applyObjectEdit(edit, 'undo');
     if (this.mode !== 'paint') return this.restoreTransform(false);
     const c = this.history.undo(this.materialMode === 'color' ? 'diffuse' : undefined);
     if (c) {
@@ -991,12 +1060,8 @@ export class Studio {
     if (this.transformEntry) return this.finishEntry(false);
     this.endStroke();
     if (this.transform.dragging) return;
-    const removal = this.nextRemoval('future');
-    if (removal) {
-      this.cancelColorPick();
-      this.removals.future.pop();
-      return this.detachObject(removal);
-    }
+    const edit = this.nextObjectEdit('future');
+    if (edit) return this.applyObjectEdit(edit, 'redo');
     if (this.mode !== 'paint') return this.restoreTransform(true);
     const c = this.history.redo(this.materialMode === 'color' ? 'diffuse' : undefined);
     if (c) {
@@ -1242,7 +1307,7 @@ export class Studio {
       const p = this.maps[this.strokeKind];
       const before = { ...p, data: this.stroke.base };
       delete p.placeholder;
-      this.clearRemovalRedo();
+      this.clearObjectRedo();
       this.history.push({
         kind: this.strokeKind,
         before,
@@ -1263,9 +1328,9 @@ export class Studio {
     this.changed();
   }
   private disposeModel() {
-    this.clearRemovalRedo();
-    for (const step of this.removals.past) step.item.dispose();
-    this.removals.past.length = 0;
+    this.clearObjectRedo();
+    for (const step of this.objectEdits.past) if (step.kind !== 'rename') step.item.dispose();
+    this.objectEdits.past.length = 0;
     this.strokeProjection = undefined;
     this.gpuPainter.clearSurface();
     this.wireframe.clear();

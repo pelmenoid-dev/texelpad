@@ -2,7 +2,7 @@ import { Box3, Quaternion, Vector3 } from 'three';
 import { strFromU8, unzipSync } from 'three/addons/libs/fflate.module.js';
 import { createArchive } from '../src/export';
 import { blankMap, copyPixels, MAPS } from '../src/maps';
-import { captureProject, decodeProject, encodeProject, restoreProject } from '../src/project';
+import { captureProject, decodeProject, encodeProject, readObjectFile, restoreProject } from '../src/project';
 import type { Studio } from '../src/studio';
 
 const panels = `v -1 -1 0
@@ -222,7 +222,7 @@ export async function sceneChecks(s: Studio, check: (name: string, test: () => P
     s.removeObject(a);
     expect(s.current === b && s.transform.object === b.model, 'Removed handles stayed attached');
     s.removeObject(b);
-    expect(!s.objects.length && s.mode === 'paint' && !!s.nextRemoval('past'), 'Last removal cannot be undone');
+    expect(!s.objects.length && s.mode === 'paint' && !!s.nextObjectEdit('past'), 'Last removal cannot be undone');
     s.undo();
     expect(s.current === b && s.mode === 'translate' && s.transform.object === b.model, 'Last object was not restored');
     s.undo();
@@ -236,9 +236,9 @@ export async function sceneChecks(s: Studio, check: (name: string, test: () => P
     s.undo(); s.undo(); s.undo();
     expect(a.model.position.x === initial, 'Old transform history was lost');
     s.redo();
-    expect(a.model.position.x === initial + 3 && !!s.nextRemoval('future'), 'Redo order changed');
+    expect(a.model.position.x === initial + 3 && !!s.nextObjectEdit('future'), 'Redo order changed');
     s.beginTransform(); a.model.position.z += 1; s.transformChanged(); s.endTransform();
-    expect(!s.nextRemoval('future'), 'A new transform must invalidate removal redo');
+    expect(!s.nextObjectEdit('future'), 'A new transform must invalidate removal redo');
   });
 
   await check('Newer paint takes priority over removal, and removal does not cross project boundaries', async () => {
@@ -272,10 +272,109 @@ export async function sceneChecks(s: Studio, check: (name: string, test: () => P
     expect(live.version === 1 && live.modelName === b.modelName, 'Deleted object leaked into saved project');
     restoreProject(s, live);
     s.undo();
-    expect(s.objects.length === 1 && !s.nextRemoval('past') && !s.nextRemoval('future'), 'Reopened project kept deletions');
+    expect(s.objects.length === 1 && !s.nextObjectEdit('past') && !s.nextObjectEdit('future'), 'Reopened project kept deletions');
     s.removeObject(s.current);
     s.newProject(); s.undo();
     expect(!s.objects.length, 'New project revived a previous object');
+  });
+
+  await check('Rename targets its own row, resolves conflicts and reaches projects and ZIP exports', async () => {
+    s.newProject();
+    await s.importModels([obj]);
+    const [a, b] = s.objects;
+    s.dirty = false;
+    s.renameObject(b, '   ');
+    expect(!s.dirty && b.modelName === 'Front', 'An empty name changed the project');
+    s.renameObject(b, ' Back ');
+    expect(s.current === a && b.modelName === 'Back (2)' && s.dirty, 'Rename changed selection or created a duplicate');
+    s.undo();
+    expect(b.modelName === 'Front', 'Rename undo lost the old name');
+    s.redo();
+    expect(b.modelName === 'Back (2)', 'Rename redo lost the new name');
+    s.renameObject(b, ' Mug ');
+    restoreProject(s, await decodeProject(await encodeProject(captureProject(s))));
+    expect(s.objects[1].modelName === 'Mug', 'Name did not survive a project round trip');
+    const zip = unzipSync(await createArchive(s, false, true));
+    expect(JSON.parse(strFromU8(zip['02-Mug/material.json'])).model === 'Mug', 'Export used the old name');
+  });
+
+  await check('Replacing geometry preserves all maps, paint history, transforms and the live split', async () => {
+    s.newProject();
+    await s.importModels([obj]);
+    const [a, b] = s.objects;
+    s.setWireframeVisible(true);
+    s.setProcessing({ texels: 2, levels: 8 });
+    s.setColors({ brightness: 23, contrast: 2, saturation: -52 });
+    for (const [i, kind] of MAPS.entries()) {
+      const map = blankMap(kind, 16, 16), before = copyPixels(map);
+      map.data[0] = 41 + i;
+      s.maps[kind] = map;
+      s.history.push({ kind, before, after: copyPixels(map), label: 'Paint' });
+    }
+    s.refresh();
+    s.setTextureEditing(true);
+    a.model.position.set(2, 4, 3);
+    a.model.rotation.y = .4;
+    a.model.scale.set(2, .75, 1);
+    s.transformChanged();
+    const source = new File([await (await fetch('./fixtures/cube.fbx')).arrayBuffer()], 'cube.fbx');
+    const { items: [cube] } = await readObjectFile(source);
+    const camera = s.camera.position.clone(), transform = a.model.matrix.clone();
+    s.replaceObject(a, cube, true);
+    expect(s.objects.length === 2 && s.current === cube && s.objects[1] === b && !a.model.parent, 'Wrong target');
+    expect(cube.model.matrix.equals(transform), 'Replacement changed the object transform');
+    expect(camera.equals(s.camera.position), 'Replacement moved the camera');
+    expect(s.textureEditing && cube.processed.diffuse.width === 8 && same(cube.processing, a.processing), 'Lost split or processing');
+    expect(s.wireframe.children.length === s.visibleMeshes.length && cube.triangles === 12, 'Stale geometry');
+    for (const kind of MAPS) {
+      expect(same(cube.maps[kind], a.maps[kind]) && cube.maps[kind].data !== a.maps[kind].data, 'Lost or shared ' + kind);
+    }
+    expect(s.history.past.length === 3 && s.nextObjectEdit('past')?.kind === 'replacement', 'Paint history was not carried over');
+    s.undo();
+    expect(s.current === a && !cube.model.parent && a.model.parent === s.scene, 'Undo left the replacement in the scene');
+    s.redo();
+    expect(s.current === cube && s.textureEditing && !a.model.parent, 'Redo lost the replacement');
+    s.removeObject(cube);
+    s.undo(); s.undo();
+    expect(s.current === a && s.objects.length === 2, 'Removal and replacement did not undo in order');
+    s.redo(); s.redo();
+    expect(s.current === b && s.objects.length === 1, 'Removal and replacement did not redo in order');
+  });
+
+  await check('Replacement can use project maps or blank maps without changing another object', async () => {
+    s.newProject();
+    await s.importModels([obj]);
+    s.setColors({ brightness: 10, contrast: 50, saturation: -50 });
+    s.setProcessing({ texels: 8 });
+    s.maps.diffuse = blankMap('diffuse', 64, 32);
+    s.maps.diffuse.data[0] = 88;
+    s.refresh();
+    s.setTextureEditing(true);
+    const project = new File([await encodeProject(captureProject(s))], 'source.pxwork');
+    const [a, b] = s.objects;
+    s.setVisible(b, false);
+    const imported = await readObjectFile(project);
+    const [replacement, unused] = imported.items;
+    unused.dispose();
+    s.replaceObject(b, replacement, false);
+    expect(!replacement.model.visible && replacement.modelName === 'Back (2)', 'Visibility or name was lost');
+    expect(s.current === a && s.textureEditing && replacement.processed.diffuse.width === 8
+      && replacement.maps.diffuse.data[0] === 88 && replacement.processing.colors?.contrast === 50, 'Project maps or selection lost');
+    const { items: [empty, other] } = await readObjectFile(obj);
+    other.dispose();
+    s.replaceObject(a, empty, false);
+    expect(!s.hasTexture && !s.textureEditing && !s.processing.colors, 'Blank map kept stale settings or split');
+    s.undo();
+    expect(s.current === a && s.textureEditing, 'Undo did not restore the split');
+    s.renameObject(a, 'Panel');
+    expect(!s.nextObjectEdit('future'), 'A new edit kept a stale replacement');
+    s.setMode('translate');
+    const { items: [next, spare] } = await readObjectFile(obj);
+    spare.dispose();
+    s.replaceObject(a, next, true);
+    expect(s.transform.object === next.model, 'Transform controls still target the replaced object');
+    s.undo();
+    expect(s.transform.object === a.model, 'Undo left stale transform controls');
   });
 
   await check('Adding a v1 project preserves its three maps, paint history and independent copies', async () => {

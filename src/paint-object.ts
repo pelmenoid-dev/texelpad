@@ -240,6 +240,13 @@ async function parseModel(file: File) {
   return object;
 }
 
+export function uniqueObjectName(value: string, names: Set<string>) {
+  const base = value.trim().slice(0, 1024) || 'Object';
+  let name = base;
+  for (let i = 2; names.has(name); i++) name = `${base.slice(0, 1000)} (${i})`;
+  return name;
+}
+
 // Apply a single offset to the group, including hidden parts. Saved transforms
 // and relative distances survive adding the same assembly more than once.
 export function placeImportedObjects(items: PaintObject[], existing: PaintObject[], right: THREE.Vector3) {
@@ -248,11 +255,8 @@ export function placeImportedObjects(items: PaintObject[], existing: PaintObject
   for (const item of existing) occupied.expandByObject(item.model);
   for (const item of items) {
     incoming.expandByObject(item.model);
-    const base = item.modelName.trim() || 'Object';
-    let name = base;
-    for (let i = 2; names.has(name); i++) name = `${base.slice(0, 1000)} (${i})`;
-    names.add(name);
-    item.modelName = name;
+    item.modelName = uniqueObjectName(item.modelName, names);
+    names.add(item.modelName);
   }
   if (occupied.isEmpty()) return;
   // Separate the two bounds along the screen's horizontal axis on the floor.

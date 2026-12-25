@@ -1662,7 +1662,7 @@ kbd {
   font-weight: 600;
 }
 
-.scene-objects .setting-heading:only-child {
+.scene-objects:not(:has(.object-list)) .setting-heading {
   margin-bottom: 0;
 }
 
@@ -1708,6 +1708,20 @@ kbd {
   min-width: 0;
 }
 
+.object-name {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  margin: 4px 0 4px 5px;
+  font-size: 12px;
+  color: var(--ink);
+  background: var(--control);
+  border: 1px solid var(--focus);
+  border-radius: 3px;
+  outline-offset: -1px;
+}
+
 .object-select span {
   white-space: nowrap;
   overflow: hidden;
@@ -1720,7 +1734,7 @@ kbd {
 }
 
 .object-row .object-visibility,
-.object-row .object-remove {
+.object-row .object-options {
   position: relative;
   min-width: 24px;
   min-height: 24px;
@@ -1729,23 +1743,29 @@ kbd {
 
 /* Extend the hit areas outwards while keeping the focus rings centered. */
 .object-visibility { margin-inline-start: 8px; }
-.object-remove { margin-inline: 2px 6px; }
+.object-options { margin-inline: 2px 6px; }
 
 .object-visibility::after,
-.object-remove::after {
+.object-options::after {
   content: "";
   position: absolute;
   inset: -4px 0;
 }
 
 .object-visibility::after { inset-inline-start: -8px; }
-.object-remove::after { inset-inline: -2px -6px; }
+.object-options::after { inset-inline: -2px -6px; }
 
-.object-row .object-visibility:hover {
+.object-row .object-visibility:hover,
+.object-row .object-options:hover:not(:disabled),
+.object-row .object-options[aria-expanded=true] {
   background: rgb(105 79 131 / 10%);
 }
 
-.object-row .object-remove:hover:not(:disabled) {
+.command-menu[data-align=end] {
+  width: 172px;
+}
+
+.command-menu>button[data-destructive]:is(:hover, :focus-visible) {
   color: #902838;
   background: rgb(170 53 68 / 14%);
 }
@@ -1786,7 +1806,7 @@ kbd {
   pointer-events: none;
 }
 
-.export-scope {
+.object-picker {
   width: 100%;
   min-width: 0;
   min-height: 34px;
@@ -1800,7 +1820,7 @@ kbd {
   text-overflow: ellipsis;
 }
 
-.export-scope:focus-visible {
+.object-picker:focus-visible {
   outline: 2px solid var(--focus);
 }
 
@@ -1818,7 +1838,8 @@ kbd {
     min-height: 44px;
     min-width: 44px;
   }
-  .object-row .object-visibility, .object-row .object-remove {
+  .object-name { height: 36px; }
+  .object-row .object-visibility, .object-row .object-options {
     min-height: 36px;
     min-width: 36px;
   }
@@ -1831,7 +1852,7 @@ kbd {
   .scene-tools:has(.scene-actions) {
     width: 276px;
   }
-  .object-transform input, .export-scope {
+  .object-transform input, .object-picker {
     height: 44px;
   }
 }
@@ -2099,7 +2120,7 @@ kbd {
   flex: none;
 }
 
-.shortcut-dialog, .remove-dialog {
+.shortcut-dialog, .object-dialog {
   width: min(628px, 100% - 24px);
   max-width: none;
   max-height: calc(100dvh - 32px);
@@ -2117,34 +2138,60 @@ kbd {
   flex-direction: column;
 }
 
-.shortcut-dialog::backdrop, .remove-dialog::backdrop {
+.shortcut-dialog::backdrop, .object-dialog::backdrop {
   background: color-mix(in srgb, var(--ink) 34%, transparent);
 }
 
-.remove-dialog {
+.object-dialog {
   width: min(360px, 100% - 24px);
   padding: 20px;
   overflow: auto;
   overscroll-behavior: contain;
 }
 
-.remove-dialog h2 {
+.object-dialog h2 {
   font-size: 16px;
 }
 
-.remove-dialog p {
+.object-dialog p {
   margin: 8px 0 20px;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
 
-.remove-actions {
+.replacement-source {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.replacement-maps {
+  min-width: 0;
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+}
+
+.replacement-maps label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  cursor: pointer;
+}
+
+.replacement-maps input {
+  accent-color: var(--focus);
+  margin: 0;
+}
+
+.object-dialog-actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
 }
 
-.remove-actions .button {
+.object-dialog-actions .button {
   min-width: 80px;
 }
 
@@ -2155,12 +2202,12 @@ kbd {
   box-shadow: none;
 }
 
-.remove-actions .remove-confirm:hover {
+.object-dialog-actions .remove-confirm:hover {
   background: #902838;
 }
 
 @media (max-width: 760px), (pointer: coarse) {
-  .remove-actions .button {
+  .replacement-maps label, .object-dialog-actions .button {
     min-height: 44px;
   }
 }

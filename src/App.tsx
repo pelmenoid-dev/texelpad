@@ -13,7 +13,8 @@ import { ProjectMenu } from './ui/ProjectMenu';
 import { SettingsMenu } from './ui/SettingsMenu';
 import { EditMenu } from './ui/EditMenu';
 import { ViewControls } from './ui/ViewControls';
-import { SceneTools, ObjectList } from './ui/SceneTools';
+import { SceneTools } from './ui/SceneTools';
+import { ObjectList } from './ui/ObjectList';
 import { captureDevSession } from './devSession';
 let devSession = import.meta.hot ? captureDevSession() : undefined;
 export default function App() {
@@ -360,7 +361,7 @@ export default function App() {
               </button>
             </div>
             {s && s.objects.length > 1 && <select
-              className="export-scope"
+              className="object-picker"
               aria-label="Objects to export"
               value={all ? 'all' : 'active'}
               onChange={e => setExportAll(e.target.value === 'all')}
@@ -455,7 +456,7 @@ export default function App() {
         onMapUpload={requestMap}
         onBrushChange={brushChange}
       >
-        {s && <ObjectList studio={s} busy={busy} onAdd={() => modelInput.current?.click()} onOpenDialog={() => setExportOpen(false)} />}
+        {s && <ObjectList studio={s} busy={busy} run={run} onAdd={() => modelInput.current?.click()} onExpand={() => setExportOpen(false)} />}
       </EditorPanel>
       {s?.textureEditing && <>
         <TextureDivider />

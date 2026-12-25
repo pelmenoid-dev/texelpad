@@ -8,6 +8,7 @@ type Action = {
   disabled?: boolean;
   shortcut?: string;
   checked?: boolean;
+  destructive?: boolean;
 };
 type Props = {
   label: string;
@@ -17,6 +18,8 @@ type Props = {
   disabled?: boolean;
   className?: string;
   triggerClass?: string;
+  alignEnd?: boolean;
+  title?: string;
   onOpen?: () => void;
 };
 export function ActionMenu({
@@ -27,6 +30,8 @@ export function ActionMenu({
   disabled,
   className = '',
   triggerClass = 'project-menu-trigger',
+  alignEnd = false,
+  title,
   onOpen
 }: Props) {
   const [open, setOpen] = useState(false),
@@ -58,22 +63,30 @@ export function ActionMenu({
     const place = () => {
       if (!trigger.current || !menu.current) return;
       const r = trigger.current.getBoundingClientRect();
+      const { offsetWidth: width, offsetHeight: height } = menu.current;
+      const left = alignEnd ? r.right - width : r.left;
+      const above = r.bottom + 6 + height > innerHeight - 12 && r.top - 6 - height >= 12;
       setPosition({
-        left: Math.max(12, Math.min(r.left, innerWidth - menu.current.offsetWidth - 12)),
-        top: Math.max(12, Math.min(r.bottom + 6, innerHeight - menu.current.offsetHeight - 12))
+        left: Math.max(12, Math.min(left, innerWidth - width - 12)),
+        top: Math.max(12, Math.min(above ? r.top - 6 - height : r.bottom + 6, innerHeight - height - 12))
       });
     };
     place();
     const observer = new ResizeObserver(place);
     observer.observe(menu.current);
+    const visibility = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) setOpen(false);
+    });
+    visibility.observe(trigger.current);
     window.addEventListener('resize', place);
     window.addEventListener('scroll', place, true);
     return () => {
       observer.disconnect();
+      visibility.disconnect();
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
     };
-  }, [open, trigger]);
+  }, [open, alignEnd]);
   useEffect(() => {
     if (!open) return;
     const buttons = items();
@@ -109,6 +122,7 @@ export function ActionMenu({
       type="button"
       className={triggerClass}
       aria-label={label}
+      title={title}
       aria-haspopup="menu"
       aria-expanded={open}
       aria-controls={open ? id : undefined}
@@ -131,6 +145,7 @@ export function ActionMenu({
       ref={menu}
       id={id}
       className="command-menu"
+      data-align={alignEnd ? 'end' : undefined}
       role="menu"
       aria-label={label}
       style={position}
@@ -163,6 +178,7 @@ export function ActionMenu({
         key={action.label}
         role={action.checked === undefined ? 'menuitem' : 'menuitemradio'}
         aria-checked={action.checked}
+        data-destructive={action.destructive || undefined}
         tabIndex={-1}
         disabled={action.disabled}
         onClick={() => {

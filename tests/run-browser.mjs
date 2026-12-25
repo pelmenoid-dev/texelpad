@@ -98,7 +98,7 @@ async function productionSmoke(baseURL) {
       exact: true
     }).setInputFiles(path.join(root, 'tests/fixtures/cube.fbx'));
     await page.getByRole('button', {
-      name: 'Remove cube.fbx',
+      name: 'Actions for cube.fbx',
       exact: true
     }).waitFor();
     await page.waitForFunction(() => !document.querySelector('.busy-overlay'));
@@ -363,7 +363,7 @@ async function productionSmoke(baseURL) {
       buffer: await fs.readFile(projectPath)
     });
     await page.getByRole('button', {
-      name: 'Remove cube.fbx',
+      name: 'Actions for cube.fbx',
       exact: true
     }).waitFor();
     await page.waitForFunction(() => !document.querySelector('.busy-overlay') && document.querySelector('.texture-preview canvas').width === 16);
@@ -375,7 +375,7 @@ async function productionSmoke(baseURL) {
     await page.getByRole('button', { name: 'Project', exact: true }).click();
     assert.equal(await page.getByRole('menuitem', { name: 'Import from another project' }).count(), 0);
     await page.keyboard.press('Escape');
-    assert.equal(await page.locator('.object-row [aria-haspopup="menu"]').count(), 0);
+    assert.equal(await page.locator('.object-row [aria-haspopup="menu"]').count(), 1);
     assert.match(await page.locator('.object-select').getAttribute('title'), /cube\.fbx · 12 triangles/);
     const chooseProject = page.waitForEvent('filechooser');
     await page.getByRole('button', { name: 'Add model', exact: true }).click();
@@ -544,7 +544,7 @@ async function productionSmoke(baseURL) {
     assert.equal(await toolbar.getByRole('spinbutton').count(), 3);
     await mode('Paint');
     assert.equal(await toolbar.getByRole('spinbutton').count(), 0);
-    assert.equal(await page.locator('.topbar .model-menu, .topbar .object-remove').count(), 0);
+    assert.equal(await page.locator('.topbar .model-menu, .topbar .object-options').count(), 0);
     const left = await page.locator('.paint-panel').boundingBox();
     const right = await page.locator('.render-panel').boundingBox();
     const list = await page.locator('.paint-panel .object-list').boundingBox();
@@ -614,18 +614,82 @@ async function productionSmoke(baseURL) {
     assert.match(await page.locator('.export-panel').innerText(), /Uses each object/);
     await scope.selectOption('active');
     await viewButton('Close export').click();
-    const removeItem = viewButton('Remove cube.fbx (2)');
+    const menuItem = name => page.getByRole('menuitem', { name, exact: true });
+    const actionsFor = name => viewButton('Actions for ' + name);
+    const other = actionsFor('cube.fbx (2)');
+    await other.click();
+    assert.deepEqual(await page.getByRole('menuitem').allTextContents(), ['Rename', 'Replace', 'Remove']);
+    await menuItem('Rename').click();
+    const nameField = page.getByRole('textbox', { name: 'Object name' });
+    await nameField.fill('Cancel this');
+    await nameField.press('Escape');
+    assert.equal(await viewButton('cube.fbx (2)').count(), 1);
+    await other.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await nameField.fill('  Second cube  ');
+    await nameField.press('Enter');
+    assert.equal(await viewButton('Second cube').getAttribute('aria-pressed'), 'false');
+    await page.keyboard.press('Control+z');
+    assert.ok(await other.isVisible());
+
+    const replaceDialog = page.getByRole('dialog', { name: 'Replace object', exact: true });
+    const chooseReplacement = async (target, name, buffer) => {
+      await actionsFor(target).click();
+      const fileEvent = page.waitForEvent('filechooser');
+      await menuItem('Replace').click();
+      const picker = await fileEvent;
+      assert.equal(picker.isMultiple(), false);
+      assert.equal(await picker.element().getAttribute('accept'), '.obj,.fbx,.pxwork');
+      await picker.setFiles({ name, mimeType: 'application/octet-stream', buffer });
+      await replaceDialog.waitFor();
+      assert.ok(await replaceDialog.getByLabel('Keep current maps').isChecked());
+    };
+    const confirmReplace = replaceDialog.getByRole('button', { name: 'Replace', exact: true });
+    const cubeFile = await fs.readFile(path.join(root, 'tests/fixtures/cube.fbx'));
+    await chooseReplacement('cube.fbx (2)', 'new.fbx', cubeFile);
+    await page.keyboard.press('Escape');
+    await replaceDialog.waitFor({ state: 'hidden' });
+    assert.ok(await other.isVisible());
+    const pair = Buffer.from('v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\no A\nf 1/1 2/2 3/3\no B\nf 1/1 2/2 3/3\n');
+    await chooseReplacement('cube.fbx (2)', 'pair.obj', pair);
+    await replaceDialog.getByRole('combobox', { name: 'New object' }).selectOption('1');
+    await confirmReplace.click();
+    await actionsFor('B').waitFor();
+    assert.equal(await viewButton('cube.fbx').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('.object-row').count(), 2);
+    await viewButton('B').click();
+    assert.equal(await previewWidth(), 8);
+    await viewButton('cube.fbx').click();
+    await page.keyboard.press('Control+z');
+    assert.ok(await other.isVisible());
+    await chooseReplacement('cube.fbx', 'new.fbx', cubeFile);
+    await replaceDialog.getByLabel('Start with blank maps').check();
+    await confirmReplace.click();
+    await actionsFor('new.fbx').waitFor();
+    assert.equal(await editTexture.isDisabled(), true);
+    await page.keyboard.press('Control+z');
+    assert.equal(await previewWidth(), 64);
+    await chooseReplacement('cube.fbx', 'saved.pxwork', await fs.readFile(projectPath));
+    await replaceDialog.getByLabel('Use maps from project').check();
+    await confirmReplace.click();
+    await page.waitForFunction(() => document.querySelector('.texture-preview canvas')?.width === 16);
+    await page.keyboard.press('Control+z');
+    assert.equal(await previewWidth(), 64);
+    const requestRemoval = async name => {
+      await actionsFor(name).click();
+      await menuItem('Remove').click();
+    };
     const confirmation = page.getByRole('dialog', { name: 'Remove object?' });
     const confirmRemove = confirmation.getByRole('button', { name: 'Remove', exact: true });
-    await removeItem.click();
+    await requestRemoval('cube.fbx (2)');
     await confirmation.waitFor();
     assert.ok((await confirmation.innerText()).includes('cube.fbx (2)'));
     assert.equal(await confirmation.getByRole('button', { name: 'Cancel' }).evaluate(el => el === document.activeElement), true);
     await page.keyboard.press('Escape');
     await confirmation.waitFor({ state: 'hidden' });
     assert.equal(await page.locator('.object-row').count(), 2);
-    assert.ok(await removeItem.evaluate(el => el === document.activeElement));
-    await removeItem.click();
+    assert.ok(await other.evaluate(el => el === document.activeElement));
+    await requestRemoval('cube.fbx (2)');
     await confirmRemove.click();
     assert.equal(await page.locator('.object-row').count(), 1);
     assert.equal(await viewButton('cube.fbx').getAttribute('aria-pressed'), 'true');
@@ -667,7 +731,7 @@ async function productionSmoke(baseURL) {
     await viewButton('extra.fbx').click();
     await page.keyboard.press('Delete');
     assert.equal(await previewWidth(), 64);
-    await viewButton('Remove cube.fbx').click();
+    await requestRemoval('cube.fbx');
     await confirmRemove.click();
     await viewButton('Add model').waitFor();
     assert.equal(await page.locator('.object-row, .view-axes, .scene-tools').count(), 0);

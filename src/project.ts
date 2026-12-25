@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { Studio } from './studio';
-import { PaintObject, projectByteLimit } from './paint-object';
+import { importObjects, PaintObject, projectByteLimit } from './paint-object';
 import { isDefaultFill, MAPS } from './maps.ts';
 import type { Change, MapKind, MaterialMode, Pixels, Processing } from './maps.ts';
 import type { Brush } from './projection.ts';
@@ -358,7 +358,10 @@ function unpackObjects(p: ProjectData): PaintObject[] {
 
 // Adding objects reads the same bytes as Open, but doesn't apply the source
 // project's palette, camera, brush or lighting to the destination.
-export async function importProjectObjects(file: File): Promise<PaintObject[]> {
+export async function readObjectFile(file: File, availableBytes = projectByteLimit) {
+  if (!/\.pxwork$/i.test(file.name)) {
+    return { fromProject: false, items: await importObjects(file, availableBytes) };
+  }
   const project = await decodeProject(file);
   if (project.version === 1 && !project.model)
     throw Error(`“${file.name}” has no 3D object. Use Open project to edit its textures.`);
@@ -367,7 +370,7 @@ export async function importProjectObjects(file: File): Promise<PaintObject[]> {
     // The same file can be added more than once, including to its own scene.
     item.model.traverse(node => { node.uuid = THREE.MathUtils.generateUUID(); });
   }
-  return items;
+  return { fromProject: true, items };
 }
 
 export function restoreProject(s: Studio, p: ProjectData): ProjectUI {

@@ -10,8 +10,8 @@ export function EditMenu({
   busy: boolean;
   onExpand: () => void;
 }) {
-  const undoRemoval = s?.nextRemoval('past');
-  const redoRemoval = s?.nextRemoval('future');
+  const undoEdit = s?.nextObjectEdit('past');
+  const redoEdit = s?.nextObjectEdit('future');
   return <ActionMenu
     label="Edit"
     className="edit-menu"
@@ -20,16 +20,16 @@ export function EditMenu({
     onOpen={onExpand}
     trigger={<>Edit<ChevronDown size={14} /></>}
     actions={[{
-      label: undoRemoval ? 'Undo removal' : s?.mode === 'paint' ? 'Undo' : 'Undo transform',
+      label: undoEdit ? `Undo ${undoEdit.kind}` : s?.mode === 'paint' ? 'Undo' : 'Undo transform',
       icon: <Undo2 size={16} />,
       shortcut: 'Ctrl+Z',
-      disabled: !undoRemoval && !s?.editHistory.past.length,
+      disabled: !undoEdit && !s?.editHistory.past.length,
       onSelect: () => s?.undo()
     }, {
-      label: redoRemoval ? 'Redo removal' : s?.mode === 'paint' ? 'Redo' : 'Redo transform',
+      label: redoEdit ? `Redo ${redoEdit.kind}` : s?.mode === 'paint' ? 'Redo' : 'Redo transform',
       icon: <Redo2 size={16} />,
       shortcut: 'Ctrl+Shift+Z',
-      disabled: !redoRemoval && !s?.editHistory.future.length,
+      disabled: !redoEdit && !s?.editHistory.future.length,
       onSelect: () => s?.redo()
     }]}
   />;
